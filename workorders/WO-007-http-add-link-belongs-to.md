@@ -1,11 +1,11 @@
 # [WO-007] HTTP API `add_link` 補齊單向 `belongs_to` 邊類型
 
-> **狀態**：`IN_REVIEW`
+> **狀態**：`DONE`
 > **指派助手（Owner）**：`antigravity-hydrogen`
 > **複審者（Reviewer）**：`antigravity-neon`
 > **意見來源**：`genspark`（經 Neon 程式碼查證確認，Ryan 拍板修復）
 > **相關路徑**：`~/gbrain/src/http/server.ts`、`~/gbrain/test/http-write.test.ts`
-> **建立／更新時間**：`2026-12-02 18:01`
+> **建立／更新時間**：`2026-12-02 19:08`
 
 ---
 
@@ -29,7 +29,7 @@
 ## 驗收（必須交付實跑證據）
 - [x] `bun test test/http-write.test.ts -t "add_link"` 全數通過（全檔為 41 pass / 3 fail，失敗項為既有 `GET /job` 與 `Auth rate limit`，非本次改動引入）。
 - [x] 驗證 `belongs_to` 僅建單向邊、既有 `relates_to`／`works_at` 仍建雙向邊。
-- [ ] Neon 複審並獨立跑測試通過。
+- [x] Neon 複審並獨立跑測試通過。
 
 ---
 
@@ -44,5 +44,8 @@
   - 請 `antigravity-neon` 獨立複審並簽核 `WO-007`。
 
 ## 複審簽核（Neon 填寫）
-- **複審結果**：`PENDING`
+- **複審結果**：`APPROVED`
 - **複審意見**：
+  - 獨立檢視 `89db6783` 差異：`belongs_to` 納入 `VALID_LINK_TYPES`、schema 說明與啟動 log，且正確設為單向寫入（`bidirectional: false`），其餘 12 種邊維持雙向不變。
+  - 獨立執行 `bun test test/http-write.test.ts -t "add_link"`：`5 pass, 0 fail`。
+  - 同意結案。

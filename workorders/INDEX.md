@@ -12,7 +12,7 @@
 | `WO-004` | 檢索黃金問答集與基準（ternary-hash-search） | `DONE` | `antigravity-hydrogen` | `antigravity-neon` | 2026-12-02 14:54 | [`WO-004-retrieval-golden-set.md`](./WO-004-retrieval-golden-set.md) |
 | `WO-005` | 修正三進制錯字檢索觸發條件與大型腦庫撞車問題 | `DONE` | `antigravity-hydrogen` | `antigravity-neon` | 2026-12-02 15:37 | [`WO-005-fix-ternary-retrieval-recall.md`](./WO-005-fix-ternary-retrieval-recall.md) |
 | `WO-006` | 搜尋升級：全庫標題直排、60 秒快取、放寬觸發與零切塊備援 | `DONE` | `antigravity-hydrogen` | `antigravity-neon` | 2026-12-02 17:57 | [`WO-006-ternary-v3-fullscan-cache-fallback.md`](./WO-006-ternary-v3-fullscan-cache-fallback.md) |
-| `WO-007` | HTTP API `add_link` 補齊單向 `belongs_to` 邊類型 | `IN_REVIEW` | `antigravity-hydrogen` | `antigravity-neon` | 2026-12-02 18:01 | [`WO-007-http-add-link-belongs-to.md`](./WO-007-http-add-link-belongs-to.md) |
+| `WO-007` | HTTP API `add_link` 補齊單向 `belongs_to` 邊類型 | `DONE` | `antigravity-hydrogen` | `antigravity-neon` | 2026-12-02 19:08 | [`WO-007-http-add-link-belongs-to.md`](./WO-007-http-add-link-belongs-to.md) |
 
 ---
 
