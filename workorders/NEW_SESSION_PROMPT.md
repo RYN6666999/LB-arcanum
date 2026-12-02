@@ -19,3 +19,8 @@
 1. 先讀取 /Users/ryan/gbrain/workorders/README.md 與 /Users/ryan/gbrain/workorders/INDEX.md。
 2. 若你要開新工單，請嚴格使用 /Users/ryan/gbrain/workorders/TEMPLATE.md 的統一格式並登記到 INDEX.md；若你要領取現有工單，請先確認無他人 IN_PROGRESS 衝突並更新狀態後再動手。
 ```
+
+
+## Ryan 溝通偏好（2026-12-02 記）
+- 向 Ryan 說明進度、決策與技術內容時，**盡可能用白話**：先講「在做什麼、為什麼、需要他決定什麼」，術語與指令放後面或括號補充。
+- 需要他拍板的事，用選項＋一句話後果表達。
