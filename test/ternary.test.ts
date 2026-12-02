@@ -6,7 +6,7 @@
  */
 import { describe, test, expect } from 'bun:test';
 import { sentenceSig, ternaryCosine, charTernaryVec, charOverlapScore, TERNARY_DIM } from '../src/core/search/ternary.ts';
-import { applyTernaryRescore, ternaryFallbackSearch, ternaryEnabled } from '../src/core/search/hybrid.ts';
+import { applyTernaryRescore, ternaryFallbackSearch, ternaryEnabled, clearTitleCache } from '../src/core/search/hybrid.ts';
 import type { BrainEngine } from '../src/core/engine.ts';
 import type { SearchResult } from '../src/core/types.ts';
 
@@ -152,5 +152,35 @@ describe('bigram 字序與大型腦庫兩階段精排 (WO-005)', () => {
 
     const paged = await ternaryFallbackSearch(mockEngine, '非暴力溝同', 3, 1);
     expect(paged[0]?.slug).not.toBe('guide/nonviolent-comm');
+  });
+
+  test('標題快取 60 秒內不重複呼叫 getAllPageTitles，chunks=0 時以 getPage 備援 (WO-006)', async () => {
+    let titleCalls = 0;
+    const mockEngine = {
+      getAllPageTitles: async () => {
+        titleCalls++;
+        return [{ slug: 'log/zero-chunk', title: 'Hippocampus Memory MCP v0.4 紀錄', type: 'log' }];
+      },
+      getChunks: async () => [],
+      getPage: async (slug: string) => ({
+        id: 77,
+        slug,
+        title: 'Hippocampus Memory MCP v0.4 紀錄',
+        type: 'log',
+        compiled_truth: '這是零切塊頁面的摘要內容',
+      }),
+    } as unknown as BrainEngine;
+
+    const r1 = await ternaryFallbackSearch(mockEngine, 'Hippocampus Memory MCP v0.4', 5, 0);
+    const r2 = await ternaryFallbackSearch(mockEngine, 'Hippocampus Memory MCP v0.4', 5, 0);
+    expect(titleCalls).toBe(1);
+    expect(r1.length).toBe(1);
+    expect(r1[0].slug).toBe('log/zero-chunk');
+    expect(r1[0].chunk_text).toContain('零切塊頁面');
+    expect(r2.length).toBe(1);
+
+    clearTitleCache(mockEngine);
+    await ternaryFallbackSearch(mockEngine, 'Hippocampus Memory MCP v0.4', 5, 0);
+    expect(titleCalls).toBe(2);
   });
 });

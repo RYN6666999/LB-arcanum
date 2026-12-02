@@ -171,12 +171,37 @@ export function applyTernaryRescore(results: SearchResult[], query: string): voi
 }
 
 /**
- * 三進制全庫召回 — 兩階段「三進制初篩 top-50 → 字元重疊與雙字組二次精排」。
- * 解決千頁以上腦庫 64 維 hash 撞車問題，並以 Promise.all 並行抓取候選頁 chunks。
+ * 標題快取（60 秒 TTL，以 WeakMap 綁定 BrainEngine 實例，避免跨測試或跨連線污染）。
+ * 同時快取每頁的 64 維三進制簽名，讓全庫標題直排只需 ~1ms。
  */
-const TERNARY_PREFILTER_THRESHOLD = 0.15; // 初篩寬鬆門檻，避免漏掉目標頁
-const TERNARY_PREFILTER_TOP = 50;         // 取 top-50 進二次精排
-const TERNARY_COMBINED_THRESHOLD = 0.35;  // 二次精排綜合門檻
+const TITLE_CACHE_TTL_MS = 60_000;
+type CachedTitleEntry = { slug: string; title: string; type?: string; sig: number[] };
+const _titleCache = new WeakMap<BrainEngine, { entries: CachedTitleEntry[]; expiresAt: number }>();
+
+export function clearTitleCache(engine?: BrainEngine): void {
+  if (engine) _titleCache.delete(engine);
+}
+
+async function getCachedTitleEntries(engine: BrainEngine): Promise<CachedTitleEntry[]> {
+  const now = Date.now();
+  const cached = _titleCache.get(engine);
+  if (cached && cached.expiresAt > now) {
+    return cached.entries;
+  }
+  const titles = await engine.getAllPageTitles();
+  const entries = titles.map((p) => ({
+    ...p,
+    sig: sentenceSig(p.title),
+  }));
+  _titleCache.set(engine, { entries, expiresAt: now + TITLE_CACHE_TTL_MS });
+  return entries;
+}
+
+/**
+ * 三進制全庫召回 — 兩階段混合評分對全庫標題直排（拿掉 top-50 硬截斷）＋並行抓 chunks。
+ * 遇到 chunks = 0 的頁面會改用 getPage 取摘要，不默默丟掉。
+ */
+const TERNARY_COMBINED_THRESHOLD = 0.35;  // 綜合門檻
 const TERNARY_RECALL_MAX = 8;
 
 export async function ternaryFallbackSearch(
@@ -188,29 +213,21 @@ export async function ternaryFallbackSearch(
   if (!ternaryEnabled()) return [];
   if (!query.trim()) return [];
 
-  let titles: { slug: string; title: string; type?: string }[] = [];
+  let entries: CachedTitleEntry[] = [];
   try {
-    titles = await engine.getAllPageTitles();
+    entries = await getCachedTitleEntries(engine);
   } catch {
     return []; // 全掃失敗不致命
   }
-  if (titles.length === 0) return [];
+  if (entries.length === 0) return [];
 
   const querySig = sentenceSig(query);
-  // 階段 1：64 維三進制全庫初篩 top-50
-  const prefiltered = titles
-    .map((p) => ({ ...p, ternarySim: ternaryCosine(querySig, sentenceSig(p.title)) }))
-    .filter((p) => p.ternarySim >= TERNARY_PREFILTER_THRESHOLD)
-    .sort((a, b) => b.ternarySim - a.ternarySim)
-    .slice(0, TERNARY_PREFILTER_TOP);
-
-  if (prefiltered.length === 0) return [];
-
-  // 階段 2：字元覆蓋 + 雙字組精準重排，破除大型腦庫撞車
-  const candidates = prefiltered
+  // 對全庫標題直接計算混合分數（字元覆蓋/雙字組 + 64 維三進制），不截斷第 51 名之後的標題
+  const candidates = entries
     .map((p) => {
       const overlap = charOverlapScore(query, p.title);
-      const sim = 0.75 * overlap + 0.25 * p.ternarySim;
+      const ternarySim = ternaryCosine(querySig, p.sig);
+      const sim = 0.75 * overlap + 0.25 * ternarySim;
       return { ...p, sim };
     })
     .filter((p) => p.sim >= TERNARY_COMBINED_THRESHOLD)
@@ -219,25 +236,46 @@ export async function ternaryFallbackSearch(
 
   if (candidates.length === 0) return [];
 
-  // 並行撈取候選頁 chunks（避免串行 N+1 雲端查詢）
+  // 並行撈取候選頁 chunks；若 chunks = 0 則改以 getPage 取頁面摘要備援
   const fetched = await Promise.all(
     candidates.map(async (c): Promise<SearchResult | null> => {
       try {
         const chunks = await engine.getChunks(c.slug);
-        if (chunks.length === 0) return null;
-        const best = chunks[0];
-        return {
-          slug: c.slug,
-          page_id: best.page_id,
-          title: c.title,
-          type: (c.type as SearchResult['type']) || 'concept',
-          chunk_text: best.chunk_text,
-          chunk_source: best.chunk_source === 'timeline' ? 'timeline' : 'compiled_truth',
-          chunk_id: best.id,
-          chunk_index: best.chunk_index,
-          score: c.sim,
-          stale: false,
-        };
+        if (chunks.length > 0) {
+          const best = chunks[0];
+          return {
+            slug: c.slug,
+            page_id: best.page_id,
+            title: c.title,
+            type: (c.type as SearchResult['type']) || 'concept',
+            chunk_text: best.chunk_text,
+            chunk_source: best.chunk_source === 'timeline' ? 'timeline' : 'compiled_truth',
+            chunk_id: best.id,
+            chunk_index: best.chunk_index,
+            score: c.sim,
+            stale: false,
+          };
+        }
+
+        // chunks = 0 防呆備援：改讀頁面本體摘要，不默默丟掉
+        if (typeof engine.getPage === 'function') {
+          const page = await engine.getPage(c.slug);
+          if (page) {
+            return {
+              slug: c.slug,
+              page_id: page.id,
+              title: page.title || c.title,
+              type: page.type || (c.type as SearchResult['type']) || 'concept',
+              chunk_text: (page.compiled_truth || page.title || c.title).slice(0, 500),
+              chunk_source: 'compiled_truth',
+              chunk_id: 0,
+              chunk_index: 0,
+              score: c.sim,
+              stale: false,
+            };
+          }
+        }
+        return null;
       } catch {
         return null; // 單頁失敗跳過
       }
@@ -344,10 +382,10 @@ export async function hybridSearch(
     return await ternaryFallbackSearch(engine, query, limit, offset);
   }
 
-  // 當精確關鍵字完全 0 命中時（極可能是中文錯字／未分詞片語），
-  // 啟用三進制標題模糊召回作為獨立一路候選送進 RRF 融合，避免被向量噪音蓋過。
+  // 當精確關鍵字命中少於 3 筆時（常見於中文錯字、未分詞片語或碰巧撞到 1 筆雜訊），
+  // 啟用三進制標題模糊召回作為獨立一路候選送進 RRF 融合。
   const ternaryList =
-    keywordResults.length === 0 && ternaryEnabled()
+    keywordResults.length < 3 && ternaryEnabled()
       ? await ternaryFallbackSearch(engine, query, innerLimit, 0)
       : [];
 

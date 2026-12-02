@@ -23,7 +23,7 @@
 
 ## 任務（按序做）
 1. **Step 1**：執行 gbrain doctor，記錄結果。
-2. **Step 2**：統計頁數、孤兒頁、🟢定稿 數量。
+2. **Step 2**：統計頁數、孤兒頁、🟢定稿 數量，並盤點 `chunks = 0`（無切塊）及缺少向量的頁面清單（僅統計，不自動寫入）。
 3. **Step 3**：輸出 docs/architecture/brain-health-snapshot-YYYYMMDD.md。
 
 ## 驗收（必須交付實跑證據）
