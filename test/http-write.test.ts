@@ -284,6 +284,7 @@ describe('GET /write — add_link', () => {
   });
 
   test('positive: creates link with explicit link_type', async () => {
+    calls.length = 0;
     const { status, body } = await get(writeUrl({
       action: 'add_link',
       from: 'people/alice',
@@ -292,6 +293,27 @@ describe('GET /write — add_link', () => {
     }));
     expect(status).toBe(200);
     expect(body.link_type).toBe('works_at');
+    expect(body.bidirectional).toBe(true);
+    expect(calls.filter(c => c.method === 'addLink')).toHaveLength(2);
+  });
+
+  test('positive: belongs_to is accepted and unidirectional only (WO-007)', async () => {
+    calls.length = 0;
+    const { status, body } = await get(writeUrl({
+      action: 'add_link',
+      from: 'notes/child',
+      to: 'atlas/domain',
+      type: 'belongs_to',
+    }));
+    expect(status).toBe(200);
+    expect(body.ok).toBe(true);
+    expect(body.link_type).toBe('belongs_to');
+    expect(body.bidirectional).toBe(false);
+    const linkCalls = calls.filter(c => c.method === 'addLink');
+    expect(linkCalls).toHaveLength(1);
+    expect(linkCalls[0].args[0]).toBe('notes/child');
+    expect(linkCalls[0].args[1]).toBe('atlas/domain');
+    expect(linkCalls[0].args[3]).toBe('belongs_to');
   });
 
   test('negative: missing from', async () => {
