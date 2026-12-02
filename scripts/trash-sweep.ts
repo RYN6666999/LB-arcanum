@@ -43,6 +43,21 @@ function log(msg: string) {
   process.stderr.write(msg + "\n");
 }
 
+async function withRetry<T>(label: string, fn: () => Promise<T>, retries = 4): Promise<T> {
+  for (let i = 1; i <= retries; i++) {
+    try {
+      return await fn();
+    } catch (err: any) {
+      const code = err?.code || err?.message || "";
+      if (i === retries) throw err;
+      const waitMs = i * 4000;
+      log(`[retry ${i}/${retries}] ${label} failed (${code}), waiting ${waitMs}ms...`);
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+  }
+  throw new Error(`${label} exhausted retries`);
+}
+
 // ── Layer 1: 自動刪除 mem/ 頁面 ───────────────────────────────────────────────
 
 async function sweepMemPages(): Promise<{ deleted: string[]; skipped: string[] }> {
@@ -222,29 +237,35 @@ async function updateTrashPage(body: string) {
 
 // ── 提醒注入 gbrain/now ───────────────────────────────────────────────────────
 
-async function injectNowReminder(pendingCount: number) {
-  if (pendingCount === 0) return;
+async function injectNowReminder(pendingCount: number): Promise<boolean> {
+  if (pendingCount === 0) return false;
 
   const rows = await db<{ compiled_truth: string | null }[]>`
     SELECT compiled_truth FROM pages WHERE slug = ${NOW_SLUG}
   `;
-  if (!rows.length) return;
+  if (!rows.length) return false;
 
   const body = rows[0].compiled_truth ?? "";
   const reminderLine = `- 🗑️ **垃圾桶待審核** ${pendingCount} 筆 — 查看 [[gbrain/trash]]，勾選後 \`bun scripts/trash-confirm.ts\``;
 
-  // 如果已有提醒行則更新，否則插入到 🟡待處理 section
   if (body.includes("🗑️ **垃圾桶待審核**")) {
     const updated = body.replace(/^- 🗑️ \*\*垃圾桶待審核\*\*.+$/m, reminderLine);
     await db`UPDATE pages SET compiled_truth = ${updated}, updated_at = NOW() WHERE slug = ${NOW_SLUG}`;
-  } else {
-    // 插入到 🟡 section 的第一行之後
-    const marker = "## 🟡待處理";
+    return true;
+  }
+
+  // 相容新版 gbrain/now（控制在 30 行上限內才插入）
+  const lineCount = body.trimEnd().split(/\r?\n/).length;
+  if (lineCount >= 29) return false;
+
+  for (const marker of ["**🔴 現在卡在哪**", "## 🟡待處理"]) {
     if (body.includes(marker)) {
       const updated = body.replace(marker + "\n", marker + "\n" + reminderLine + "\n");
       await db`UPDATE pages SET compiled_truth = ${updated}, updated_at = NOW() WHERE slug = ${NOW_SLUG}`;
+      return true;
     }
   }
+  return false;
 }
 
 // ── Main ─────────────────────────────────────────────────────────────────────
@@ -256,7 +277,7 @@ log(`\n=== gbrain trash-sweep ${DRY_RUN ? "(dry-run)" : ""} — ${scanDate} ===\
 let autoDeleted: string[] = [];
 if (LAYER === "all" || LAYER === "1") {
   log("── Layer 1: mem/ 自動清理 ──");
-  const result = await sweepMemPages();
+  const result = await withRetry("sweepMemPages", () => sweepMemPages());
   autoDeleted = result.deleted;
   log(`  刪除: ${result.deleted.length} 筆${DRY_RUN ? ` (dry-run: ${result.skipped.length} 筆)` : ""}`);
 }
@@ -265,7 +286,7 @@ if (LAYER === "all" || LAYER === "1") {
 let candidates: OrphanCandidate[] = [];
 if (LAYER === "all" || LAYER === "2") {
   log("── Layer 2: 孤立頁面掃描 ──");
-  candidates = await scanOrphanCandidates();
+  candidates = await withRetry("scanOrphanCandidates", () => scanOrphanCandidates());
   log(`  新候選: ${candidates.length} 筆`);
   for (const c of candidates) {
     log(`  · ${c.slug} (${c.reason})`);
@@ -274,20 +295,22 @@ if (LAYER === "all" || LAYER === "2") {
 
 // 更新 gbrain/trash
 if (!DRY_RUN) {
-  const existingRows = await db<{ compiled_truth: string | null }[]>`
+  const existingRows = await withRetry("readTrashPage", () => db<{ compiled_truth: string | null }[]>`
     SELECT compiled_truth FROM pages WHERE slug = ${TRASH_SLUG}
-  `;
+  `);
   const existing = existingRows[0]?.compiled_truth ?? "";
 
   const newBody = buildTrashBody({ existing, newCandidates: candidates, autoDeleted, scanDate });
-  await updateTrashPage(newBody);
+  await withRetry("updateTrashPage", () => updateTrashPage(newBody));
   log(`\n✅ gbrain/trash 已更新`);
 
   // 計算總待審核數
   const pendingCount = newBody.match(/^- \[ \] /gm)?.length ?? 0;
-  await injectNowReminder(pendingCount);
-  if (pendingCount > 0) {
+  const injected = await withRetry("injectNowReminder", () => injectNowReminder(pendingCount));
+  if (injected) {
     log(`🔔 gbrain/now 提醒已注入（待審核: ${pendingCount} 筆）`);
+  } else if (pendingCount > 0) {
+    log(`ℹ️ gbrain/trash 待審核 ${pendingCount} 筆（因 gbrain/now 行數上限未重複注入）`);
   }
 } else {
   log(`\n[dry-run] 未寫入任何資料`);

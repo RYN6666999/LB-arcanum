@@ -110,20 +110,27 @@ async function compressPage(slug: string): Promise<{ distilledSlug: string; ok: 
   const now = new Date().toISOString().slice(0, 10);
   const fullContent = [
     "---",
-    `title: ${slug} (distilled)`,
-    `source: ${slug}`,
-    `created: ${now}`,
-    `distilled_at: ${now}`,
+    "type: concept",
+    `title: "${slug.replace(/"/g, '\\"')} (distilled)"`,
+    `source: "${slug.replace(/"/g, '\\"')}"`,
+    `created: "${now}"`,
+    `distilled_at: "${now}"`,
     "---",
     "",
     distilled,
   ].join("\n");
 
-  await db`
-    INSERT INTO pages (slug, compiled_truth, created_at, updated_at)
-    VALUES (${distilledSlug}, ${fullContent}, NOW(), NOW())
-    ON CONFLICT (slug) DO UPDATE SET compiled_truth = ${fullContent}, updated_at = NOW()
-  `;
+  const putProc = Bun.spawnSync(
+    ["/Users/ryan/.bun/bin/gbrain", "put", distilledSlug, "--content", fullContent],
+    { stdout: "pipe", stderr: "pipe" }
+  );
+  if (putProc.exitCode !== 0) {
+    return {
+      distilledSlug,
+      ok: false,
+      error: `gbrain put failed: ${putProc.stderr.toString().slice(0, 200)}`,
+    };
+  }
 
   await deletePage(slug);
   return { distilledSlug, ok: true };

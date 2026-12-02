@@ -661,6 +661,7 @@ const add_link: Operation = {
     await ctx.engine.addLink(
       p.from as string, p.to as string,
       (p.context as string) || '', (p.link_type as string) || '',
+      'manual',
     );
     return { status: 'ok' };
   },

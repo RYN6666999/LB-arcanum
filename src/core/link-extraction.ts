@@ -33,7 +33,7 @@ export interface EntityRef {
  *   - Our domain extensions: tech, finance, personal, openclaw (domain-organized wikis)
  *   - Our entity prefix: entities (we kept some legacy entities/projects/ pages)
  */
-const DIR_PATTERN = '(?:people|companies|meetings|concepts|deal|civic|project|projects|source|media|yc|tech|finance|personal|openclaw|entities)';
+const DIR_PATTERN = '(?:people|companies|meetings|concepts|deal|civic|project|projects|source|media|yc|tech|finance|personal|openclaw|entities|atlas|fdd|growth|ai|outside|wiki|log|aris|mem|handoff|1-銷售系統|2-認知分層|3-異議處理|4-培訓會議|5-故事見證|6-面試招募|7-業務工具|ai提示詞|每日閱讀|好文收藏|房多多工作)';
 
 /**
  * Match `[Name](path)` markdown links pointing to entity directories.
