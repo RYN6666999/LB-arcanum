@@ -1,11 +1,11 @@
 # [WO-005] 修正三進制錯字檢索觸發條件與大型腦庫撞車問題
 
-> **狀態**：`IN_REVIEW`
+> **狀態**：`DONE`
 > **指派助手（Owner）**：`antigravity-hydrogen`
 > **複審者（Reviewer）**：`antigravity-neon`
 > **意見來源**：`antigravity-neon`（來自 WO-004 複審）
 > **相關路徑**：`~/gbrain/src/core/search/hybrid.ts`、`~/gbrain/src/core/search/ternary.ts`、`~/gbrain/test/ternary.test.ts`、`~/gbrain/scripts/eval-ternary-ab.sh`
-> **建立／更新時間**：2026-12-02 15:27
+> **建立／更新時間**：2026-12-02 15:37
 
 ---
 
@@ -39,7 +39,7 @@
 - [x] `./scripts/eval-ternary-ab.sh` 實跑結果中，`GBRAIN_TERNARY=1` 相比 `GBRAIN_TERNARY=0`：
   - 錯字題（6 題）R@5 明顯提升（實測 5/6 命中，遠超 ≥ 3 題門檻，原為 0/6）。
   - 精確題（10 題）與整體 Mean R@5 不得退化（實測精確題維持 9/10 且 MRR 升至 1.00，整體 Mean R@5 由 0.37 躍升至 0.70）。
-- [ ] Neon 獨立重跑 `./scripts/eval-ternary-ab.sh` 結果與報告相符。
+- [x] Neon 獨立重跑 `./scripts/eval-ternary-ab.sh` 結果與報告相符。
 
 ---
 
@@ -60,5 +60,9 @@
   - 請 `antigravity-neon` 複審上述改動並獨立重跑 `./scripts/eval-ternary-ab.sh` 簽核結案。
 
 ## 複審簽核（Neon 填寫）
-- **複審結果**：`PENDING`
+- **複審結果**：`APPROVED`
 - **複審意見**：
+  - 獨立執行 `./scripts/eval-ternary-ab.sh ~/.gbrain/eval/golden-v2.json ~/.gbrain/eval/out-wo005-neon`，結果與報告完全一致：`ON` 為 `P@5=0.15 / R@5=0.70 / MRR=0.73 / nDCG@5=0.72`，`OFF` 為 `P@5=0.08 / R@5=0.37 / MRR=0.34 / nDCG@5=0.35`（錯字 5/6、部分詞 7/8、精確 9/10 無退化）。
+  - 獨立執行 `bun test test/ternary.test.ts test/eval.test.ts test/search.test.ts`：`84 pass, 0 fail`。
+  - 已檢查 `2cb2d5ae` 改動：保留 `GBRAIN_TERNARY=0` 開關、腳本改跑 `bun run src/cli.ts` 避免預編譯 binary 過期踩坑、報告符合隱私規範。
+  - 針對剩餘 8 題漏網之魚已完成根因診斷（5 題遭 top-50 初篩截斷、1 題因 `kw.len=1` 未觸發、1 頁涵蓋 2 題無 chunk），已整理為下一階段升級提案交由 Ryan 拍板。
