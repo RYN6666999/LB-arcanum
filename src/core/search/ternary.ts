@@ -23,12 +23,13 @@ function charCategory(char: string): number {
   return 5;
 }
 
-/** FNV-1a 64 維 hash % 3 → {0,1,2} */
-function ternaryHash(char: string, dimIdx: number): number {
-  const cp = char.codePointAt(0)!;
-  const cat = charCategory(char);
+/** FNV-1a 64 維 hash % 3 → {0,1,2}，支援單字元或雙字組 token */
+function ternaryHash(token: string, dimIdx: number): number {
+  const chars = Array.from(token);
+  const cp = chars.length === 1 ? chars[0].codePointAt(0)! : 0;
+  const cat = chars.length === 1 ? charCategory(chars[0]) : 6; // 6 = multi-char token (bigram)
   let h = 2166136261;
-  const seed = `${cp}|${cat}|${dimIdx}`;
+  const seed = chars.length === 1 ? `${cp}|${cat}|${dimIdx}` : `bg:${token}|${cat}|${dimIdx}`;
   for (let i = 0; i < seed.length; i++) {
     h ^= seed.charCodeAt(i);
     h = (h * 16777619) & 0xffffffff;
@@ -36,11 +37,11 @@ function ternaryHash(char: string, dimIdx: number): number {
   return h % 3;
 }
 
-/** 單字元 → 64 維 [-1,0,+1] 向量 */
-export function charTernaryVec(char: string): number[] {
+/** token（單字元或雙字組）→ 64 維 [-1,0,+1] 向量 */
+export function charTernaryVec(token: string): number[] {
   const vec = new Array<number>(TERNARY_DIM);
   for (let d = 0; d < TERNARY_DIM; d++) {
-    const h = ternaryHash(char, d);
+    const h = ternaryHash(token, d);
     vec[d] = h === 2 ? 1 : h === 1 ? -1 : 0;
   }
   return vec;
@@ -75,14 +76,12 @@ export function sentenceSig(text: string): number[] {
     for (let i = 0; i < TERNARY_DIM; i++) acc[i] += v[i] * w * 0.65;
   }
 
-  // bigram 項 (權重 0.25) — 先把兩字元向量平均，再乘權重
+  // bigram 項 (權重 0.35) — 直接對雙字組做獨立 hash，區分字序（「上海」≠「海上」）
   for (const [bg, cnt] of bigram) {
-    const [c1, c2] = bg;
-    const v1 = charTernaryVec(c1);
-    const v2 = charTernaryVec(c2);
+    const v = charTernaryVec(bg);
     const w = cnt / totalB;
     for (let i = 0; i < TERNARY_DIM; i++) {
-      acc[i] += ((v1[i] + v2[i]) / 2) * w * 0.25;
+      acc[i] += v[i] * w * 0.35;
     }
   }
 
@@ -102,4 +101,46 @@ export function ternaryCosine(sigA: number[], sigB: number[]): number {
   }
   const denom = Math.sqrt(magA) * Math.sqrt(magB);
   return denom === 0 ? 0 : dot / denom;
+}
+
+function normalizeForOverlap(text: string): string {
+  return text.toLowerCase().replace(/[\s\-_/:：，。！？、()（）「」【】\[\]]+/g, '');
+}
+
+/**
+ * 字元覆蓋率 + 雙字組 Dice 精準重排分數（0..1）。
+ * 用於 64 維三進制初篩 top-K 後的二次精排，解決千頁以上腦庫的 hash 撞車問題。
+ */
+export function charOverlapScore(query: string, target: string): number {
+  const qNorm = normalizeForOverlap(query);
+  const tNorm = normalizeForOverlap(target);
+  if (!qNorm || !tNorm) return 0;
+
+  const qChars = Array.from(qNorm);
+  const tCharSet = new Set(Array.from(tNorm));
+
+  // Query 字元在目標中出現的比例（容忍個別錯字）
+  let matchedChars = 0;
+  for (const ch of qChars) {
+    if (tCharSet.has(ch)) matchedChars++;
+  }
+  const charCov = matchedChars / qChars.length;
+
+  // 雙字組重疊率（區分字序與相鄰字串）
+  const tChars = Array.from(tNorm);
+  if (qChars.length < 2 || tChars.length < 2) return charCov;
+
+  const qBigrams = new Set<string>();
+  for (let i = 0; i < qChars.length - 1; i++) qBigrams.add(qChars[i] + qChars[i + 1]);
+  const tBigrams = new Set<string>();
+  for (let i = 0; i < tChars.length - 1; i++) tBigrams.add(tChars[i] + tChars[i + 1]);
+
+  let bgHit = 0;
+  for (const bg of qBigrams) {
+    if (tBigrams.has(bg)) bgHit++;
+  }
+  const bgCov = bgHit / qBigrams.size;
+  const bgDice = (2 * bgHit) / (qBigrams.size + tBigrams.size);
+
+  return 0.50 * charCov + 0.35 * bgCov + 0.15 * bgDice;
 }

@@ -5,8 +5,9 @@
  * 這是 gbrain ts_rank('simple') 對中文搜不到的洞。
  */
 import { describe, test, expect } from 'bun:test';
-import { sentenceSig, ternaryCosine, charTernaryVec, TERNARY_DIM } from '../src/core/search/ternary.ts';
-import { applyTernaryRescore } from '../src/core/search/hybrid.ts';
+import { sentenceSig, ternaryCosine, charTernaryVec, charOverlapScore, TERNARY_DIM } from '../src/core/search/ternary.ts';
+import { applyTernaryRescore, ternaryFallbackSearch, ternaryEnabled } from '../src/core/search/hybrid.ts';
+import type { BrainEngine } from '../src/core/engine.ts';
 import type { SearchResult } from '../src/core/types.ts';
 
 describe('ternarySig dimension', () => {
@@ -79,5 +80,77 @@ describe('applyTernaryRescore 接線（在真實檢索管線中提升錯字結�
     const before = unrelatedChunk.score;
     applyTernaryRescore(results, '汽候變遷');
     expect(results[0].score).toBe(before);  // 無關 cosine -0.03，低於門檻，不動
+  });
+
+  test('內文未含關鍵字但標題錯字命中時仍會 boost', () => {
+    const titleHit = makeResult({
+      slug: 't1',
+      title: '氣候變遷應對指南',
+      chunk_text: '這一段內文完全沒有出現那四個字，只談一般概念。',
+      score: 0.5,
+    });
+    const before = titleHit.score;
+    applyTernaryRescore([titleHit], '汽候變遷');
+    expect(titleHit.score).toBeGreaterThan(before);
+  });
+
+  test('GBRAIN_TERNARY=0 關閉開關時不修改分數', () => {
+    const prev = process.env.GBRAIN_TERNARY;
+    process.env.GBRAIN_TERNARY = '0';
+    try {
+      expect(ternaryEnabled()).toBe(false);
+      const chunk = makeResult({ slug: 'typo', chunk_text: '氣候變遷影響台灣農業收成', score: 0.5 });
+      applyTernaryRescore([chunk], '汽候變遷');
+      expect(chunk.score).toBe(0.5);
+    } finally {
+      if (prev === undefined) delete process.env.GBRAIN_TERNARY;
+      else process.env.GBRAIN_TERNARY = prev;
+    }
+  });
+});
+
+describe('bigram 字序與大型腦庫兩階段精排 (WO-005)', () => {
+  test('bigram hash 區分字序（「上海故事」vs「海上故事」向量不同）', () => {
+    const a = sentenceSig('上海故事研究');
+    const b = sentenceSig('海上故事研究');
+    expect(a).not.toEqual(b);
+  });
+
+  test('charOverlapScore 錯字目標頁高於干擾頁', () => {
+    const hit = charOverlapScore('非暴力溝同', '非暴力溝通技巧指南');
+    const noise = charOverlapScore('非暴力溝同', '如何溝通與團隊協作方法');
+    expect(hit).toBeGreaterThan(noise);
+  });
+
+  test('ternaryFallbackSearch 在多干擾頁下能撈回錯字目標並帶出正確 type 與 offset', async () => {
+    const titles = Array.from({ length: 120 }, (_, i) => ({
+      slug: `noise/page-${i}`,
+      title: `筆記整理與溝通方法第 ${i} 篇`,
+      type: 'concept',
+    }));
+    titles.splice(60, 0, {
+      slug: 'guide/nonviolent-comm',
+      title: '非暴力溝通核心技巧',
+      type: 'project',
+    });
+
+    const mockEngine = {
+      getAllPageTitles: async () => titles,
+      getChunks: async (slug: string) => ([{
+        id: 101,
+        page_id: 9,
+        chunk_index: 0,
+        chunk_text: `Chunk for ${slug}`,
+        chunk_source: 'compiled_truth' as const,
+      }]),
+    } as unknown as BrainEngine;
+
+    const top = await ternaryFallbackSearch(mockEngine, '非暴力溝同', 3, 0);
+    expect(top.length).toBeGreaterThan(0);
+    expect(top[0].slug).toBe('guide/nonviolent-comm');
+    expect(top[0].type).toBe('project');
+
+    const paged = await ternaryFallbackSearch(mockEngine, '非暴力溝同', 3, 1);
+    expect(paged[0]?.slug).not.toBe('guide/nonviolent-comm');
   });
 });

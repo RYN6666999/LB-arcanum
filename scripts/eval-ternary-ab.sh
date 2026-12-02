@@ -13,11 +13,11 @@ fi
 mkdir -p "$OUT_DIR"
 
 echo "== [1/2] GBRAIN_TERNARY=1 (ON) =="
-GBRAIN_TERNARY=1 bin/gbrain eval --qrels "$QRELS" --strategy hybrid --k "$K" | tee "$OUT_DIR/ternary-1.txt"
+GBRAIN_TERNARY=1 bun run src/cli.ts eval --qrels "$QRELS" --strategy hybrid --k "$K" | tee "$OUT_DIR/ternary-1.txt"
 
 echo ""
 echo "== [2/2] GBRAIN_TERNARY=0 (OFF) =="
-GBRAIN_TERNARY=0 bin/gbrain eval --qrels "$QRELS" --strategy hybrid --k "$K" | tee "$OUT_DIR/ternary-0.txt"
+GBRAIN_TERNARY=0 bun run src/cli.ts eval --qrels "$QRELS" --strategy hybrid --k "$K" | tee "$OUT_DIR/ternary-0.txt"
 
 echo ""
 echo "== Summary (Mean P@$K / R@$K / MRR / nDCG@$K) =="

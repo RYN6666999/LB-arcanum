@@ -1,11 +1,11 @@
 # [WO-005] 修正三進制錯字檢索觸發條件與大型腦庫撞車問題
 
-> **狀態**：`OPEN`
+> **狀態**：`IN_REVIEW`
 > **指派助手（Owner）**：`antigravity-hydrogen`
 > **複審者（Reviewer）**：`antigravity-neon`
 > **意見來源**：`antigravity-neon`（來自 WO-004 複審）
 > **相關路徑**：`~/gbrain/src/core/search/hybrid.ts`、`~/gbrain/src/core/search/ternary.ts`、`~/gbrain/test/ternary.test.ts`、`~/gbrain/scripts/eval-ternary-ab.sh`
-> **建立／更新時間**：2026-12-02 14:54
+> **建立／更新時間**：2026-12-02 15:27
 
 ---
 
@@ -35,18 +35,29 @@
    - 重跑 `./scripts/eval-ternary-ab.sh` 產出新版比較報告 `docs/benchmarks/YYYY-MM-DD-ternary-hash-v2-ab-report.md`（僅含統計數字）。
 
 ## 驗收（必須交付實跑證據）
-- [ ] `bun test test/ternary.test.ts test/eval.test.ts test/search.test.ts` 全數通過。
-- [ ] `./scripts/eval-ternary-ab.sh` 實跑結果中，`GBRAIN_TERNARY=1` 相比 `GBRAIN_TERNARY=0`：
-  - 錯字題（6 題）R@5 明顯提升（至少命中 ≥ 3 題，原為 0 題）。
-  - 精確題（10 題）與整體 Mean R@5 不得退化（維持 ≥ 0.37）。
+- [x] `bun test test/ternary.test.ts test/eval.test.ts test/search.test.ts` 全數通過。
+- [x] `./scripts/eval-ternary-ab.sh` 實跑結果中，`GBRAIN_TERNARY=1` 相比 `GBRAIN_TERNARY=0`：
+  - 錯字題（6 題）R@5 明顯提升（實測 5/6 命中，遠超 ≥ 3 題門檻，原為 0/6）。
+  - 精確題（10 題）與整體 Mean R@5 不得退化（實測精確題維持 9/10 且 MRR 升至 1.00，整體 Mean R@5 由 0.37 躍升至 0.70）。
 - [ ] Neon 獨立重跑 `./scripts/eval-ternary-ab.sh` 結果與報告相符。
 
 ---
 
 ## 執行者回報（Owner 填寫）
 - **變更檔案／頁面**：
+  - `src/core/search/ternary.ts`：雙字組改為獨立 hash（區分字序）；新增 `charOverlapScore` 供大型腦庫二次精排。
+  - `src/core/search/hybrid.ts`：`keywordResults.length === 0` 時將標題模糊召回作為獨立一路候選送入 `rrfFusion`；`applyTernaryRescore` 同時比對 `title` 與 `chunk_text`；`ternaryFallbackSearch` 改為兩階段精排、`Promise.all` 並行抓 chunk，並支援 `offset` 與頁面 `type`。
+  - `src/core/engine.ts`、`src/core/postgres-engine.ts`、`src/core/pglite-engine.ts`：`getAllPageTitles()` 增加回傳選填欄位 `type`。
+  - `scripts/eval-ternary-ab.sh`：改用 `bun run src/cli.ts eval` 直接跑最新原始碼（避開未重編譯 `bin/gbrain` 踩坑）。
+  - `test/ternary.test.ts`：新增字序敏感度、防撞車兩階段精排、標題重排、`offset` 與 `GBRAIN_TERNARY=0` 開關單元測試。
+  - `docs/benchmarks/2026-12-02-ternary-hash-v2-ab-report.md`：新版 A/B 基準報告（僅統計數字，不含私人頁面名稱）。
 - **實跑驗證指令與結果**：
+  - `bun test test/ternary.test.ts test/eval.test.ts test/search.test.ts` → `84 pass, 0 fail`。
+  - `./scripts/eval-ternary-ab.sh ~/.gbrain/eval/golden-v2.json ~/.gbrain/eval/out-wo005-v2`（並已同步 `bun run build` 更新本機 `bin/gbrain`）：
+    - `GBRAIN_TERNARY=0`（OFF）：Mean `P@5=0.08 / R@5=0.37 / MRR=0.34 / nDCG@5=0.35`（錯字 0/6、部分詞 3/8、精確 9/10）。
+    - `GBRAIN_TERNARY=1`（ON）：Mean `P@5=0.15 / R@5=0.70 / MRR=0.73 / nDCG@5=0.72`（錯字 5/6、部分詞 7/8、精確 9/10、同義 1/6）。
 - **遺留問題／下一步**：
+  - 請 `antigravity-neon` 複審上述改動並獨立重跑 `./scripts/eval-ternary-ab.sh` 簽核結案。
 
 ## 複審簽核（Neon 填寫）
 - **複審結果**：`PENDING`

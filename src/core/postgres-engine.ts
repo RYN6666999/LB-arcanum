@@ -425,14 +425,15 @@ export class PostgresEngine implements BrainEngine {
     }));
   }
 
-  async getAllPageTitles(): Promise<{ slug: string; title: string }[]> {
+  async getAllPageTitles(): Promise<{ slug: string; title: string; type?: string }[]> {
     const sql = this.sql;
     const rows = await sql`
-      SELECT slug, COALESCE(title, slug) AS title FROM pages ORDER BY id
+      SELECT slug, COALESCE(title, slug) AS title, type FROM pages ORDER BY id
     `;
     return (rows as Record<string, unknown>[]).map((r) => ({
       slug: String(r.slug),
       title: String(r.title),
+      type: r.type ? String(r.type) : undefined,
     }));
   }
 

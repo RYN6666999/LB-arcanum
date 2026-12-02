@@ -14,7 +14,7 @@ import { MAX_SEARCH_LIMIT, clampSearchLimit } from '../engine.ts';
 import type { SearchResult, SearchOpts, Chunk } from '../types.ts';
 import { embed } from '../embedding.ts';
 import { dedupResults } from './dedup.ts';
-import { sentenceSig, ternaryCosine } from './ternary.ts';
+import { sentenceSig, ternaryCosine, charOverlapScore } from './ternary.ts';
 import { autoDetectDetail } from './intent.ts';
 import { readFileSync } from 'fs';
 import { homedir } from 'os';
@@ -141,7 +141,7 @@ export function applyTagBoost(
  * 保守設計：只 boost 不壓抑，不會把真正無關的排到前面。失敗由呼叫端吞掉。
  */
 const TERNARY_BOOST_THRESHOLD = 0.25;  // 低門檻，只護住「有字元重疊」的候選
-const TERNARY_BOOST_STRENGTH = 0.4;    // boost 幅度上限（0..1）
+const TERNARY_BOOST_STRENGTH = 0.8;    // boost 幅度上限
 
 /** A/B 測試開關：GBRAIN_TERNARY=0 關閉三進制通道（預設開啟，行為不變）。 */
 export function ternaryEnabled(): boolean {
@@ -153,14 +153,15 @@ export function applyTernaryRescore(results: SearchResult[], query: string): voi
   if (results.length === 0 || !query.trim()) return;
 
   const querySig = sentenceSig(query);
-  // 補償式 boost：不壓抑原始分數，只在三進制 cosine 高時加分碼。
-  // 錯字/同義的候選，原始 ts_rank 給低分，但三進制揭示高字元重疊 → 拉回。
-  // 完全無關的 cosine 低 → 不變，保持原始排序。
+  // 補償式 boost：不壓抑原始分數，只在三進制 cosine 或字元重疊高時加分碼。
+  // 同時比對 title 與 chunk_text，解決僅比對內文前 200 字忽略標題的問題。
   const boosts = results.map((r) => {
-    const cosine = ternaryCosine(querySig, sentenceSig(r.chunk_text.slice(0, 200)));
-    const excess = cosine - TERNARY_BOOST_THRESHOLD; // 超過門檻的部分才算 bonus
+    const chunkCosine = ternaryCosine(querySig, sentenceSig(r.chunk_text.slice(0, 200)));
+    const titleCosine = r.title ? ternaryCosine(querySig, sentenceSig(r.title)) : 0;
+    const titleOverlap = r.title ? charOverlapScore(query, r.title) : 0;
+    const sim = Math.max(chunkCosine, titleCosine, titleOverlap);
+    const excess = sim - TERNARY_BOOST_THRESHOLD;
     if (excess <= 0) return r.score;
-    // bonus = 超出門檻比例 × 強度，疊加到原始分數（不放縮）
     return r.score * (1 + TERNARY_BOOST_STRENGTH * excess);
   });
 
@@ -170,27 +171,24 @@ export function applyTernaryRescore(results: SearchResult[], query: string): voi
 }
 
 /**
- * 三進制全庫召回 fallback — 當關鍵字 + 向量都撈不到候選（錯字/同義完全落空）時救回。
- *
- * 為什麼要這層：錯字查詢（如「拼牌定位」）在 ts_rank 可能完全 0 命中，重排層
- * (`applyTernaryRescore`) 只在「已有候選」內 boost，搆不到沒進候選的內容。
- *
- * 高效策略（避免雲端 DB 全表 chunk 掃描）：先拉全庫「頁 title」（輕量單欄），
- * 對 query 算 title 級三進制 cosine 找出錯字相近頁；命中頁再個別撈 chunk。
- * 這樣只查幾百個 title 字串，不拉整庫 chunk，雲端 Postgres 也快。
+ * 三進制全庫召回 — 兩階段「三進制初篩 top-50 → 字元重疊與雙字組二次精排」。
+ * 解決千頁以上腦庫 64 維 hash 撞車問題，並以 Promise.all 並行抓取候選頁 chunks。
  */
-const TERNARY_TITLE_THRESHOLD = 0.28;   // title 級召迴門檻：需真有字元重疊
+const TERNARY_PREFILTER_THRESHOLD = 0.15; // 初篩寬鬆門檻，避免漏掉目標頁
+const TERNARY_PREFILTER_TOP = 50;         // 取 top-50 進二次精排
+const TERNARY_COMBINED_THRESHOLD = 0.35;  // 二次精排綜合門檻
 const TERNARY_RECALL_MAX = 8;
 
 export async function ternaryFallbackSearch(
   engine: BrainEngine,
   query: string,
   limit: number,
+  offset = 0,
 ): Promise<SearchResult[]> {
   if (!ternaryEnabled()) return [];
   if (!query.trim()) return [];
 
-  let titles: { slug: string; title: string }[] = [];
+  let titles: { slug: string; title: string; type?: string }[] = [];
   try {
     titles = await engine.getAllPageTitles();
   } catch {
@@ -199,40 +197,56 @@ export async function ternaryFallbackSearch(
   if (titles.length === 0) return [];
 
   const querySig = sentenceSig(query);
-  // 對每頁 title 算三進制 cosine，找出錯字相近的候選頁
-  const candidates = titles
-    .map((p) => ({ ...p, sim: ternaryCosine(querySig, sentenceSig(p.title)) }))
-    .filter((p) => p.sim >= TERNARY_TITLE_THRESHOLD)
+  // 階段 1：64 維三進制全庫初篩 top-50
+  const prefiltered = titles
+    .map((p) => ({ ...p, ternarySim: ternaryCosine(querySig, sentenceSig(p.title)) }))
+    .filter((p) => p.ternarySim >= TERNARY_PREFILTER_THRESHOLD)
+    .sort((a, b) => b.ternarySim - a.ternarySim)
+    .slice(0, TERNARY_PREFILTER_TOP);
+
+  if (prefiltered.length === 0) return [];
+
+  // 階段 2：字元覆蓋 + 雙字組精準重排，破除大型腦庫撞車
+  const candidates = prefiltered
+    .map((p) => {
+      const overlap = charOverlapScore(query, p.title);
+      const sim = 0.75 * overlap + 0.25 * p.ternarySim;
+      return { ...p, sim };
+    })
+    .filter((p) => p.sim >= TERNARY_COMBINED_THRESHOLD)
     .sort((a, b) => b.sim - a.sim)
     .slice(0, TERNARY_RECALL_MAX);
 
   if (candidates.length === 0) return [];
 
-  // 對候選頁撈 chunk，取每頁最好的一塊
-  const results: SearchResult[] = [];
-  for (const c of candidates) {
-    try {
-      const chunks = await engine.getChunks(c.slug);
-      if (chunks.length === 0) continue;
-      const best = chunks[0]; // 首塊通常具代表性
-      results.push({
-        slug: c.slug,
-        page_id: best.page_id,
-        title: c.title,
-        type: 'concept',
-        chunk_text: best.chunk_text,
-        chunk_source: best.chunk_source === 'timeline' ? 'timeline' : 'compiled_truth',
-        chunk_id: best.id,
-        chunk_index: best.chunk_index,
-        score: c.sim,
-        stale: false,
-      });
-    } catch {
-      // 單頁失敗跳過
-    }
-  }
+  // 並行撈取候選頁 chunks（避免串行 N+1 雲端查詢）
+  const fetched = await Promise.all(
+    candidates.map(async (c): Promise<SearchResult | null> => {
+      try {
+        const chunks = await engine.getChunks(c.slug);
+        if (chunks.length === 0) return null;
+        const best = chunks[0];
+        return {
+          slug: c.slug,
+          page_id: best.page_id,
+          title: c.title,
+          type: (c.type as SearchResult['type']) || 'concept',
+          chunk_text: best.chunk_text,
+          chunk_source: best.chunk_source === 'timeline' ? 'timeline' : 'compiled_truth',
+          chunk_id: best.id,
+          chunk_index: best.chunk_index,
+          score: c.sim,
+          stale: false,
+        };
+      } catch {
+        return null; // 單頁失敗跳過
+      }
+    }),
+  );
+
+  const results = fetched.filter((r): r is SearchResult => r !== null);
   results.sort((a, b) => b.score - a.score);
-  return results.slice(0, Math.min(limit, TERNARY_RECALL_MAX));
+  return results.slice(offset, offset + Math.min(limit, TERNARY_RECALL_MAX));
 }
 
 export interface HybridSearchOpts extends SearchOpts {
@@ -292,7 +306,7 @@ export async function hybridSearch(
     if (keywordResults.length > 0) {
       return dedupResults(keywordResults).slice(offset, offset + limit);
     }
-    return await ternaryFallbackSearch(engine, query, limit);
+    return await ternaryFallbackSearch(engine, query, limit, offset);
   }
 
   // Determine query variants (optionally with expansion)
@@ -321,17 +335,27 @@ export async function hybridSearch(
     // Embedding failure is non-fatal, fall back to keyword-only
   }
 
-  if (vectorLists.length === 0) {
-    // vector 不可用/失敗：keyword 撈不到時改走三進制全庫召回（錯字容錯）
+  const hasVectorHits = vectorLists.some(l => l.length > 0);
+  if (!hasVectorHits) {
+    // vector 不可用/失敗或全空：keyword 撈不到時改走三進制全庫召回（錯字容錯）
     if (keywordResults.length > 0) {
       return dedupResults(keywordResults).slice(offset, offset + limit);
     }
-    return await ternaryFallbackSearch(engine, query, limit);
+    return await ternaryFallbackSearch(engine, query, limit, offset);
   }
+
+  // 當精確關鍵字完全 0 命中時（極可能是中文錯字／未分詞片語），
+  // 啟用三進制標題模糊召回作為獨立一路候選送進 RRF 融合，避免被向量噪音蓋過。
+  const ternaryList =
+    keywordResults.length === 0 && ternaryEnabled()
+      ? await ternaryFallbackSearch(engine, query, innerLimit, 0)
+      : [];
 
   // Merge all result lists via RRF (includes normalization + boost)
   // Skip boost for detail=high (temporal/event queries want natural ranking)
-  const allLists = [...vectorLists, keywordResults];
+  const allLists = ternaryList.length > 0
+    ? [...vectorLists, keywordResults, ternaryList]
+    : [...vectorLists, keywordResults];
   let fused = rrfFusion(allLists, opts?.rrfK ?? RRF_K, detail !== 'high');
 
   // Cosine re-scoring before dedup so semantically better chunks survive
