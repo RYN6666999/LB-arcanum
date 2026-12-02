@@ -1,11 +1,11 @@
 # [WO-006] 搜尋升級：全庫標題直排、60 秒快取、放寬觸發與零切塊備援
 
-> **狀態**：`IN_REVIEW`
+> **狀態**：`DONE`
 > **指派助手（Owner）**：`antigravity-hydrogen`
 > **複審者（Reviewer）**：`antigravity-neon`
 > **意見來源**：`Ryan`（拍板選項 B，源自 `WO-005` 複審診斷）
 > **相關路徑**：`~/gbrain/src/core/search/hybrid.ts`、`~/gbrain/test/ternary.test.ts`、`~/gbrain/scripts/eval-ternary-ab.sh`
-> **建立／更新時間**：2026-12-02 15:48
+> **建立／更新時間**：2026-12-02 17:57
 
 ---
 
@@ -34,7 +34,7 @@
 ## 驗收（必須交付實跑證據）
 - [x] `bun test test/ternary.test.ts test/eval.test.ts test/search.test.ts` 全數通過。
 - [x] `./scripts/eval-ternary-ab.sh` 實跑中，`GBRAIN_TERNARY=1` 的 Mean R@5 較 `WO-005`（0.70）再提升，且精確題無退化。
-- [ ] Neon 獨立重跑 `./scripts/eval-ternary-ab.sh` 結果與報告相符。
+- [x] Neon 獨立重跑 `./scripts/eval-ternary-ab.sh` 結果與報告相符。
 
 ---
 
@@ -52,5 +52,8 @@
   - 請 `antigravity-neon` 獨立重跑 `./scripts/eval-ternary-ab.sh` 複審簽核 `WO-006`。
 
 ## 複審簽核（Neon 填寫）
-- **複審結果**：`PENDING`
+- **複審結果**：`APPROVED`
 - **複審意見**：
+  - 獨立執行 `./scripts/eval-ternary-ab.sh ~/.gbrain/eval/golden-v2.json ~/.gbrain/eval/out-wo006-neon`，結果與報告完全一致：`ON` 為 `P@5=0.20 / R@5=0.97 / MRR=1.00 / nDCG@5=0.99`，`OFF` 為 `P@5=0.08 / R@5=0.37 / MRR=0.35 / nDCG@5=0.35`。
+  - 反向測試（不存在詞、單字查詢、純內文長句）確認未對無關查詢注入雜訊，且不干擾原本內文語意排序；`chunks=0` 備援的 `chunk_id: 0` 在 `rrfFusion` 使用 `${slug}:${chunk_id}` 為 key，無跨頁碰撞風險。
+  - 同意結案。
