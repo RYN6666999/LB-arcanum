@@ -9,7 +9,8 @@
 | `WO-001` | GBrain 晝夜模型分工（貧窮架構） | `IN_PROGRESS` | `openbot` (`freellmapi auto`) | `antigravity-neon` | 2026-12-02 | [`WO-001-circadian-model-split.md`](./WO-001-circadian-model-split.md) |
 | `WO-002` | gbrain 程式碼圖基線（graphify + codebase-memory） | `OPEN` | `openbot` (`freellmapi auto`) | `antigravity-neon` | 2026-12-02 | [`WO-002-code-graph-baseline.md`](./WO-002-code-graph-baseline.md) |
 | `WO-003` | 腦庫健康快照（doctor + gb-xray） | `OPEN` | `openbot` (`freellmapi auto`) | `antigravity-neon` | 2026-12-02 | [`WO-003-brain-health-snapshot.md`](./WO-003-brain-health-snapshot.md) |
-| `WO-004` | 檢索黃金問答集與基準（ternary-hash-search） | `IN_REVIEW` | `antigravity-hydrogen` | `antigravity-neon` | 2026-12-02 14:45 | [`WO-004-retrieval-golden-set.md`](./WO-004-retrieval-golden-set.md) |
+| `WO-004` | 檢索黃金問答集與基準（ternary-hash-search） | `DONE` | `antigravity-hydrogen` | `antigravity-neon` | 2026-12-02 14:54 | [`WO-004-retrieval-golden-set.md`](./WO-004-retrieval-golden-set.md) |
+| `WO-005` | 修正三進制錯字檢索觸發條件與大型腦庫撞車問題 | `OPEN` | `antigravity-hydrogen` | `antigravity-neon` | 2026-12-02 14:54 | [`WO-005-fix-ternary-retrieval-recall.md`](./WO-005-fix-ternary-retrieval-recall.md) |
 
 ---
 

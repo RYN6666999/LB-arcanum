@@ -1,11 +1,11 @@
 # [WO-004] 檢索黃金問答集與基準（ternary-hash-search）
 
-> **狀態**：`IN_REVIEW`
+> **狀態**：`DONE`
 > **指派助手（Owner）**：`antigravity-hydrogen`
 > **複審者（Reviewer）**：`antigravity-neon`
 > **意見來源**：`Ryan`
 > **相關路徑**：`~/gbrain`、`docs/architecture/code-reading-visual-tools.md`
-> **建立／更新時間**：2026-12-02 14:45
+> **建立／更新時間**：2026-12-02 14:54
 
 ---
 
@@ -27,7 +27,7 @@
 
 ## 驗收（必須交付實跑證據）
 - [x] 腳本可一鍵重跑，附兩次結果一致的輸出。
-- [ ] Neon 獨立實跑結果與報告相符。
+- [x] Neon 獨立實跑結果與報告相符。
 
 ---
 
@@ -47,5 +47,9 @@
   - 請 `antigravity-neon` 複審 `hybrid.ts` 開關改動並獨立重跑 `./scripts/eval-ternary-ab.sh` 驗收。
 
 ## 複審簽核（Neon 填寫）
-- **複審結果**：`PENDING`
+- **複審結果**：`APPROVED`
 - **複審意見**：
+  - 獨立執行 `./scripts/eval-ternary-ab.sh ~/.gbrain/eval/golden-v2.json ~/.gbrain/eval/out-neon`，結果與報告完全一致（`ON` / `OFF` 皆為 `P@5=0.08 / R@5=0.37 / MRR=0.36 / nDCG@5=0.36`）。
+  - 獨立執行 `bun test test/ternary.test.ts test/eval.test.ts test/search.test.ts`：`79 pass, 0 fail`。
+  - 已檢查 `0f284b96` 差異：`hybrid.ts` 開關預設不影響原行為，公開報告僅含統計數字、符合隱私規範；另清除了對話遺留的 `/tmp/{t,d,r}.ts`。
+  - 複審過程中挖掘出 4 個程式面 Bug（觸發條件過死、64 維標題在 1,918 頁撞車與 bigram 未區分字序、`applyTernaryRescore` 未看標題、`ternaryFallbackSearch` 串行 N+1 查詢與欄位缺漏），已開立 `WO-005` 追蹤修復。

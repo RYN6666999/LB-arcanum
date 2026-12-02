@@ -1,0 +1,53 @@
+# [WO-005] 修正三進制錯字檢索觸發條件與大型腦庫撞車問題
+
+> **狀態**：`OPEN`
+> **指派助手（Owner）**：`antigravity-hydrogen`
+> **複審者（Reviewer）**：`antigravity-neon`
+> **意見來源**：`antigravity-neon`（來自 WO-004 複審）
+> **相關路徑**：`~/gbrain/src/core/search/hybrid.ts`、`~/gbrain/src/core/search/ternary.ts`、`~/gbrain/test/ternary.test.ts`、`~/gbrain/scripts/eval-ternary-ab.sh`
+> **建立／更新時間**：2026-12-02 14:54
+
+---
+
+## 背景
+`WO-004` 實測證實，三進制哈希檢索在真實腦庫（1,918 頁）的混合搜尋中開與關完全無差異（錯字 6 題皆 0 分、整體 R@5 皆 0.37）。複審定位出 4 個程式面 Bug，需修正後以同一份 30 題基準重測驗證。
+
+## 工具事實（別踩坑）
+- `bin/gbrain search` 走純關鍵字搜尋（`searchKeyword`），不經過 `hybridSearch`；測試混合與三進制檢索必須用 `bin/gbrain query` 或 `bin/gbrain eval --strategy hybrid`。
+- 基準對照腳本：`./scripts/eval-ternary-ab.sh ~/.gbrain/eval/golden-v2.json`（單次跑完約 4～5 分鐘）。
+- 既有單元測試：`bun test test/ternary.test.ts test/eval.test.ts test/search.test.ts`。
+
+## 鐵律（不可違反）
+1. 不得修改 `🟢定稿` 頁、不得刪除任何腦庫頁面、不得 `git push --force`。
+2. 動工前先於 `INDEX.md` 改為 `IN_PROGRESS` 並標註領單者與時間。
+3. 保留 `GBRAIN_TERNARY=0` 開關以利 A/B 對照；不得把真實頁面標題或私人資訊寫入公開 repo 檔案或測試。
+4. 主寫者 Hydrogen 不得自行簽核，完成後須改為 `IN_REVIEW` 交由 Neon 複審並獨立重跑基準。
+
+## 任務（按序做）
+1. **Step 1（修觸發條件）**：修改 `src/core/search/hybrid.ts`，不再等到「無 API Key 或 vector 失敗」才啟用錯字召回；當 `keywordResults.length === 0`（或 vector 回傳全空、或候選最高分偏低）時，將標題模糊召回作為獨立一路候選送進 `rrfFusion`，而非僅當最後 fallback。
+2. **Step 2（修大型腦庫標題撞車與 bigram 演算法）**：
+   - 修正 `src/core/search/ternary.ts` 的 bigram 編碼（目前將兩字元向量平均 `(v1+v2)/2`，未區分字序且等同重複加權 unigram），改為真正對雙字組本身做 hash（或搭配字元 n-gram / Dice / Levenshtein 對三進制初篩 top 50 標題做二次精排），解決 1,918 頁下 43～347 頁撞車問題。
+3. **Step 3（修重排與效能缺漏）**：
+   - `applyTernaryRescore` 同時考量 `r.title` 與 `r.chunk_text`（不再只看內文前 200 字）。
+   - `ternaryFallbackSearch`（或新標題召回函式）改用 `Promise.all` 並行抓取候選頁 chunks（避免串行 N+1 雲端查詢），並支援 `offset`、帶入正確頁面類型而非寫死 `'concept'`。
+4. **Step 4（補單元測試與 A/B 重測報告）**：
+   - 補齊 `test/ternary.test.ts`（含 `GBRAIN_TERNARY=0` 開關、字序敏感度、大規模撞車情境與 `hybridSearch` 整合測試）。
+   - 重跑 `./scripts/eval-ternary-ab.sh` 產出新版比較報告 `docs/benchmarks/YYYY-MM-DD-ternary-hash-v2-ab-report.md`（僅含統計數字）。
+
+## 驗收（必須交付實跑證據）
+- [ ] `bun test test/ternary.test.ts test/eval.test.ts test/search.test.ts` 全數通過。
+- [ ] `./scripts/eval-ternary-ab.sh` 實跑結果中，`GBRAIN_TERNARY=1` 相比 `GBRAIN_TERNARY=0`：
+  - 錯字題（6 題）R@5 明顯提升（至少命中 ≥ 3 題，原為 0 題）。
+  - 精確題（10 題）與整體 Mean R@5 不得退化（維持 ≥ 0.37）。
+- [ ] Neon 獨立重跑 `./scripts/eval-ternary-ab.sh` 結果與報告相符。
+
+---
+
+## 執行者回報（Owner 填寫）
+- **變更檔案／頁面**：
+- **實跑驗證指令與結果**：
+- **遺留問題／下一步**：
+
+## 複審簽核（Neon 填寫）
+- **複審結果**：`PENDING`
+- **複審意見**：
