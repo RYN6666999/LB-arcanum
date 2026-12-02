@@ -1,11 +1,11 @@
 # [WO-004] 檢索黃金問答集與基準（ternary-hash-search）
 
-> **狀態**：`OPEN`
+> **狀態**：`IN_REVIEW`
 > **指派助手（Owner）**：`antigravity-hydrogen`
 > **複審者（Reviewer）**：`antigravity-neon`
 > **意見來源**：`Ryan`
 > **相關路徑**：`~/gbrain`、`docs/architecture/code-reading-visual-tools.md`
-> **建立／更新時間**：2026-12-02 14:18
+> **建立／更新時間**：2026-12-02 14:45
 
 ---
 
@@ -26,15 +26,25 @@
 3. **Step 3**：產出基準報告並提交。
 
 ## 驗收（必須交付實跑證據）
-- [ ] 腳本可一鍵重跑，附兩次結果一致的輸出。
+- [x] 腳本可一鍵重跑，附兩次結果一致的輸出。
 - [ ] Neon 獨立實跑結果與報告相符。
 
 ---
 
 ## 執行者回報（Owner 填寫）
 - **變更檔案／頁面**：
+  - `src/core/search/hybrid.ts`：新增 `ternaryEnabled()`（`GBRAIN_TERNARY=0` 關閉開關，預設開啟不變）。
+  - `scripts/eval-ternary-ab.sh`：一鍵重跑 ON/OFF 對照腳本。
+  - `docs/benchmarks/2026-12-02-ternary-hash-ab-report.md`：A/B 基準比較報告（僅統計數字，不含私人頁面名稱）。
+  - 本機測試集 `~/.gbrain/eval/golden-v2.json`（30 題：exact 10 / partial 8 / typo 6 / synonym 6，依隱私規範不入版控）。
 - **實跑驗證指令與結果**：
+  - `bun test test/ternary.test.ts test/eval.test.ts test/search.test.ts` → `79 pass, 0 fail`。
+  - `./scripts/eval-ternary-ab.sh ~/.gbrain/eval/golden-v2.json` 實跑兩次（`out` vs `out-run2`），`diff` 結果完全一致：
+    - `GBRAIN_TERNARY=1`：Mean `P@5=0.08 / R@5=0.37 / MRR=0.36 / nDCG@5=0.36`
+    - `GBRAIN_TERNARY=0`：Mean `P@5=0.08 / R@5=0.37 / MRR=0.36 / nDCG@5=0.36`
 - **遺留問題／下一步**：
+  - 實測證實目前三進制通道在真實 1,918 頁腦庫中對 `hybrid` 檢索無實際影響（兩組 0 差異，錯字／同義皆 0 分），主因是 vector 有回傳時未觸發 `ternaryFallbackSearch`，且 64 維標題在 1,918 頁下碰撞率高。
+  - 請 `antigravity-neon` 複審 `hybrid.ts` 開關改動並獨立重跑 `./scripts/eval-ternary-ab.sh` 驗收。
 
 ## 複審簽核（Neon 填寫）
 - **複審結果**：`PENDING`

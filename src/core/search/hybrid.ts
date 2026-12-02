@@ -143,7 +143,13 @@ export function applyTagBoost(
 const TERNARY_BOOST_THRESHOLD = 0.25;  // 低門檻，只護住「有字元重疊」的候選
 const TERNARY_BOOST_STRENGTH = 0.4;    // boost 幅度上限（0..1）
 
+/** A/B 測試開關：GBRAIN_TERNARY=0 關閉三進制通道（預設開啟，行為不變）。 */
+export function ternaryEnabled(): boolean {
+  return process.env.GBRAIN_TERNARY !== '0';
+}
+
 export function applyTernaryRescore(results: SearchResult[], query: string): void {
+  if (!ternaryEnabled()) return;
   if (results.length === 0 || !query.trim()) return;
 
   const querySig = sentenceSig(query);
@@ -181,6 +187,7 @@ export async function ternaryFallbackSearch(
   query: string,
   limit: number,
 ): Promise<SearchResult[]> {
+  if (!ternaryEnabled()) return [];
   if (!query.trim()) return [];
 
   let titles: { slug: string; title: string }[] = [];
