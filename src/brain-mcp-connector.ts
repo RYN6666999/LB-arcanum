@@ -1,0 +1,216 @@
+#!/usr/bin/env bun
+import { timingSafeEqual } from 'crypto';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { loadConfig, toEngineConfig } from './core/config.ts';
+import { createEngine } from './core/engine-factory.ts';
+import type { BrainEngine } from './core/engine.ts';
+import { operations, OperationError } from './core/operations.ts';
+import type { Operation, OperationContext } from './core/operations.ts';
+import { buildToolDefs } from './mcp/tool-defs.ts';
+import { BRAIN_EXTRA_TOOL_DEFS, isBrainExtraTool, callBrainExtraTool } from './mcp/brain-tools.ts';
+import { OAuthProvider, loadOrCreateOwnerToken } from './http/oauth.ts';
+import { VERSION } from './version.ts';
+
+// Ensure gbrain embedding calls hit OpenAI directly rather than any local proxy
+process.env.OPENAI_BASE_URL = 'https://api.openai.com/v1';
+
+const PORT = parseInt(process.env.GBRAIN_MCP_PORT || '4242', 10);
+const HOST = process.env.GBRAIN_MCP_HOST || '127.0.0.1';
+const PUBLIC_URL = (process.env.GBRAIN_PUBLIC_URL || `http://127.0.0.1:${PORT}`).replace(/\/+$/, '');
+const STATIC_TOKEN = process.env.GBRAIN_HTTP_TOKEN?.trim() || undefined;
+const FULL_TOOLS = process.env.GBRAIN_MCP_FULL_TOOLS === '1' || process.env.GBRAIN_MCP_FULL_TOOLS === 'true';
+const SLIM_CORE_OPS = new Set(['get_page', 'put_page', 'search']);
+const MAX_OP_RESULT_CHARS = Math.max(500, parseInt(process.env.GBRAIN_MAX_RESULT_CHARS || '6000', 10));
+
+function getExposedOperations(): Operation[] {
+  return FULL_TOOLS ? operations : operations.filter(o => SLIM_CORE_OPS.has(o.name));
+}
+
+function truncateResultText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const omitted = text.length - maxChars;
+  return `${text.slice(0, maxChars)}\n...[truncated ${omitted} chars; narrow query or fetch specific slug]`;
+}
+
+function verifyStaticToken(expected: string | undefined, provided: string): boolean {
+  if (!expected || !provided) return false;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(provided, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+function validateParams(op: Operation, params: Record<string, unknown>): string | null {
+  for (const [key, def] of Object.entries(op.params)) {
+    if (def.required && (params[key] === undefined || params[key] === null)) {
+      return `Missing required parameter: ${key}`;
+    }
+    if (params[key] !== undefined && params[key] !== null) {
+      const val = params[key];
+      const expected = def.type;
+      if (expected === 'string' && typeof val !== 'string') return `Parameter "${key}" must be a string`;
+      if (expected === 'number' && typeof val !== 'number') return `Parameter "${key}" must be a number`;
+      if (expected === 'boolean' && typeof val !== 'boolean') return `Parameter "${key}" must be a boolean`;
+      if (expected === 'object' && (typeof val !== 'object' || Array.isArray(val))) return `Parameter "${key}" must be an object`;
+      if (expected === 'array' && !Array.isArray(val)) return `Parameter "${key}" must be an array`;
+    }
+  }
+  return null;
+}
+
+function createConnectorMcpServer(engine: BrainEngine): Server {
+  const server = new Server(
+    { name: 'gbrain', version: VERSION },
+    { capabilities: { tools: {} } },
+  );
+
+  const allToolDefs = [...buildToolDefs(getExposedOperations()), ...BRAIN_EXTRA_TOOL_DEFS];
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: allToolDefs,
+  }));
+
+  server.setRequestHandler(CallToolRequestSchema, async (request: any) => {
+    const { name, arguments: params } = request.params;
+    const safeParams = (params || {}) as Record<string, unknown>;
+
+    if (isBrainExtraTool(name)) {
+      return callBrainExtraTool(name, safeParams);
+    }
+
+    const op = operations.find(o => o.name === name);
+    if (!op) {
+      return { content: [{ type: 'text', text: `Error: Unknown tool: ${name}` }], isError: true };
+    }
+
+    const ctx: OperationContext = {
+      engine,
+      config: loadConfig() || { engine: 'postgres' },
+      logger: {
+        info: (msg: string) => process.stderr.write(`[info] ${msg}\n`),
+        warn: (msg: string) => process.stderr.write(`[warn] ${msg}\n`),
+        error: (msg: string) => process.stderr.write(`[error] ${msg}\n`),
+      },
+      dryRun: !!(safeParams.dry_run),
+      remote: true,
+    };
+
+    const validationError = validateParams(op, safeParams);
+    if (validationError) {
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ error: 'invalid_params', message: validationError }, null, 2) }],
+        isError: true,
+      };
+    }
+
+    try {
+      const result = await op.handler(ctx, safeParams);
+      return { content: [{ type: 'text', text: truncateResultText(JSON.stringify(result), MAX_OP_RESULT_CHARS) }] };
+    } catch (e: unknown) {
+      if (e instanceof OperationError) {
+        return { content: [{ type: 'text', text: JSON.stringify(e.toJSON()) }], isError: true };
+      }
+      const msg = e instanceof Error ? e.message : String(e);
+      return { content: [{ type: 'text', text: `Error: ${msg}` }], isError: true };
+    }
+  });
+
+  return server;
+}
+
+async function main() {
+  const cfg = loadConfig();
+  if (!cfg) {
+    console.error('No gbrain config found. Run: gbrain init');
+    process.exit(1);
+  }
+  const engineCfg = toEngineConfig(cfg);
+  const engine = await createEngine(engineCfg);
+  await engine.connect(engineCfg);
+
+  const ownerToken = loadOrCreateOwnerToken();
+  const oauth = new OAuthProvider({
+    ownerToken,
+    approvalBase: PUBLIC_URL,
+    resourceUrls: [
+      `${PUBLIC_URL}/mcp`,
+      `http://127.0.0.1:${PORT}/mcp`,
+      `http://localhost:${PORT}/mcp`,
+    ],
+  });
+
+  const totalTools = getExposedOperations().length + BRAIN_EXTRA_TOOL_DEFS.length;
+
+  Bun.serve({
+    port: PORT,
+    hostname: HOST,
+    async fetch(req) {
+      const url = new URL(req.url);
+      const p = url.pathname;
+
+      if (p === '/health' && req.method === 'GET') {
+        return Response.json({
+          ok: true,
+          status: 'ok',
+          service: 'gbrain-mcp-connector',
+          version: VERSION,
+          engine: engine.kind,
+          tools: totalTools,
+          oauth: true,
+          public_url: PUBLIC_URL,
+        });
+      }
+
+      const oauthResp = await oauth.handleRequest(req, url);
+      if (oauthResp) return oauthResp;
+
+      if (p === '/mcp') {
+        if (req.method === 'OPTIONS') {
+          return new Response(null, {
+            status: 204,
+            headers: {
+              'Access-Control-Allow-Origin': '*',
+              'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+              'Access-Control-Allow-Headers': 'Content-Type, Authorization, MCP-Protocol-Version, Mcp-Session-Id',
+            },
+          });
+        }
+
+        const authHeader = req.headers.get('Authorization') || '';
+        const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        const ok = oauth.verifyAccessToken(bearer) || verifyStaticToken(STATIC_TOKEN, bearer);
+
+        if (!ok) {
+          return Response.json(
+            { error: 'unauthorized', message: 'OAuth 2.1 or Bearer token required' },
+            {
+              status: 401,
+              headers: {
+                'WWW-Authenticate': oauth.wwwAuthenticateHeader(PUBLIC_URL),
+                'Access-Control-Allow-Origin': '*',
+              },
+            },
+          );
+        }
+
+        const transport = new WebStandardStreamableHTTPServerTransport({
+          sessionIdGenerator: undefined,
+        });
+        const mcpServer = createConnectorMcpServer(engine);
+        await mcpServer.connect(transport);
+        return transport.handleRequest(req);
+      }
+
+      return Response.json({ error: 'not_found' }, { status: 404 });
+    },
+  });
+
+  console.error(`[gbrain-mcp-connector] listening on http://${HOST}:${PORT} (public: ${PUBLIC_URL}, tools: ${totalTools})`);
+}
+
+main().catch((err) => {
+  console.error('[gbrain-mcp-connector] fatal:', err);
+  process.exit(1);
+});
