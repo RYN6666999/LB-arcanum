@@ -46,7 +46,7 @@ import { getCliOptions, cliOptsToProgressOptions } from './cli-options.ts';
 
 // ─── Types ─────────────────────────────────────────────────────────
 
-export type CyclePhase = 'lint' | 'backlinks' | 'sync' | 'extract' | 'embed' | 'orphans';
+export type CyclePhase = 'lint' | 'backlinks' | 'sync' | 'extract' | 'embed' | 'orphans' | 'scent-metabolize';
 
 export const ALL_PHASES: CyclePhase[] = [
   'lint',
@@ -56,6 +56,8 @@ export const ALL_PHASES: CyclePhase[] = [
   'embed',
   'orphans',
 ];
+
+export const VALID_PHASES: CyclePhase[] = [...ALL_PHASES, 'scent-metabolize'];
 
 /**
  * Phases that mutate state (filesystem or DB) and therefore should
@@ -68,6 +70,7 @@ const NEEDS_LOCK_PHASES: ReadonlySet<CyclePhase> = new Set([
   'sync',
   'extract',
   'embed',
+  'scent-metabolize',
 ]);
 
 export type PhaseStatus = 'ok' | 'warn' | 'fail' | 'skipped';
@@ -584,7 +587,9 @@ export async function runCycle(
   opts: CycleOpts,
 ): Promise<CycleReport> {
   const start = performance.now();
-  const phases = opts.phases ?? ALL_PHASES;
+  const { isScentMetabolizeEnabled } = await import('./scent/metabolize.ts');
+  const phases: CyclePhase[] =
+    opts.phases ?? (isScentMetabolizeEnabled() ? VALID_PHASES : ALL_PHASES);
   const dryRun = !!opts.dryRun;
   const pull = !!opts.pull;
   const timestamp = new Date().toISOString();
@@ -735,6 +740,47 @@ export async function runCycle(
       } else {
         progress.start('cycle.orphans');
         const { result, duration_ms } = await timePhase(() => runPhaseOrphans(engine));
+        result.duration_ms = duration_ms;
+        phaseResults.push(result);
+        progress.finish();
+      }
+      await safeYield(opts.yieldBetweenPhases);
+    }
+
+    // ── Phase 7: scent-metabolize (SPEC-0005 M4) ────────────────
+    if (phases.includes('scent-metabolize')) {
+      const { metabolizeScents } = await import('./scent/metabolize.ts');
+      if (!engine) {
+        phaseResults.push({
+          phase: 'scent-metabolize',
+          status: 'skipped',
+          duration_ms: 0,
+          summary: 'no database connected',
+          details: { reason: 'no_database' },
+        });
+      } else {
+        progress.start('cycle.scent-metabolize');
+        const { result, duration_ms } = await timePhase(async () => {
+          try {
+            const report = await metabolizeScents(engine, { dryRun });
+            return {
+              phase: 'scent-metabolize' as const,
+              status: 'ok' as const,
+              duration_ms: 0,
+              summary: `scanned ${report.scanned} scent(s), cooled ${report.cooled_to_cold}, capsule ${report.capsule_entries} entries (${report.capsule_chars} chars)`,
+              details: { ...report },
+            };
+          } catch (e) {
+            return {
+              phase: 'scent-metabolize' as const,
+              status: 'fail' as const,
+              duration_ms: 0,
+              summary: 'scent-metabolize phase failed',
+              details: {},
+              error: makeErrorFromException(e),
+            };
+          }
+        });
         result.duration_ms = duration_ms;
         phaseResults.push(result);
         progress.finish();

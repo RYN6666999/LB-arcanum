@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test';
-import { mkdtempSync, rmSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
@@ -26,6 +26,11 @@ import {
   getAudnMode,
 } from '../src/core/scent/audn-gate.ts';
 import { operationsByName } from '../src/core/operations.ts';
+import {
+  MAX_CAPSULE_CHARS,
+  metabolizeScents,
+  type ScentCapsule,
+} from '../src/core/scent/metabolize.ts';
 import { DEFAULT_SCENT_CONFIG, type PageScentRecord } from '../src/core/scent/types.ts';
 import type { SearchResult } from '../src/core/types.ts';
 
@@ -421,6 +426,35 @@ describe('SPEC-0005 M1 + M2-A: Information Scent Engine', () => {
       if (prevMode === undefined) delete process.env.GBRAIN_AUDN_MODE;
       else process.env.GBRAIN_AUDN_MODE = prevMode;
     }
+  });
+
+  test('M4: metabolizeScents cools stale pages, updates bridges, and exports <=800-token public capsule', async () => {
+    const capsulePath = join(tmpDir, 'scent-capsule.json');
+    const report = await metabolizeScents(engine, {
+      capsulePath,
+      coldAfterDays: 90,
+      allowedCapsuleNamespaces: ['public'],
+    });
+
+    expect(report.scanned).toBeGreaterThan(0);
+    expect(report.cooled_to_cold).toBeGreaterThanOrEqual(1); // security/seatbelt-sandbox aged 120d
+    expect(report.capsule_chars).toBeLessThanOrEqual(MAX_CAPSULE_CHARS);
+    expect(existsSync(capsulePath)).toBe(true);
+
+    const capsule = JSON.parse(readFileSync(capsulePath, 'utf-8')) as ScentCapsule;
+    expect(capsule.schema_version).toBe('1');
+    const slugs = capsule.entries.map(e => e.slug);
+    expect(slugs).toContain('hardware/glass-5d-base');
+    // Private & SUPERSEDED & COLD entries must never leak into public hot capsule
+    expect(slugs).not.toContain('private/secret-vault');
+    expect(slugs).not.toContain('projects/scent-v1-old');
+    expect(slugs).not.toContain('projects/scent-v2');
+    expect(slugs).not.toContain('security/seatbelt-sandbox');
+
+    const coldCheck = (await getScentsForSlugs(engine, ['security/seatbelt-sandbox'])).get(
+      'security/seatbelt-sandbox',
+    );
+    expect(coldCheck?.status).toBe('COLD');
   });
 
   test('L3 Rollback: dropScentTables removes sidecars without harming core pages', async () => {

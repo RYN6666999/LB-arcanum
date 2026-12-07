@@ -27,6 +27,7 @@ import type { BrainEngine } from '../core/engine.ts';
 import {
   runCycle,
   ALL_PHASES,
+  VALID_PHASES,
   type CyclePhase,
   type CycleReport,
 } from '../core/cycle.ts';
@@ -44,11 +45,11 @@ interface DreamArgs {
 function parseArgs(args: string[]): DreamArgs {
   const phaseIdx = args.indexOf('--phase');
   const rawPhase = phaseIdx !== -1 ? args[phaseIdx + 1] : null;
-  const phase = rawPhase && (ALL_PHASES as string[]).includes(rawPhase)
+  const phase = rawPhase && (VALID_PHASES as string[]).includes(rawPhase)
     ? (rawPhase as CyclePhase)
     : null;
   if (rawPhase && !phase) {
-    console.error(`Unknown phase "${rawPhase}". Valid: ${ALL_PHASES.join(', ')}`);
+    console.error(`Unknown phase "${rawPhase}". Valid: ${VALID_PHASES.join(', ')}`);
     process.exit(1);
   }
 
@@ -110,7 +111,7 @@ extract, and embed. Designed for cron (exits when done).
 Options:
   --dry-run           Preview all fixes without writing (fs or DB)
   --json              Emit the CycleReport as JSON (agent-readable)
-  --phase <name>      Run a single phase: ${ALL_PHASES.join(' | ')}
+  --phase <name>      Run a single phase: ${VALID_PHASES.join(' | ')}
   --pull              git pull the brain repo before syncing (default: no pull)
   --dir <path>        Brain directory (default: configured brain)
   --help, -h          Show this help
