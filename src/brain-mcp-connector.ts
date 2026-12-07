@@ -21,7 +21,13 @@ const HOST = process.env.GBRAIN_MCP_HOST || '127.0.0.1';
 const PUBLIC_URL = (process.env.GBRAIN_PUBLIC_URL || `http://127.0.0.1:${PORT}`).replace(/\/+$/, '');
 const STATIC_TOKEN = process.env.GBRAIN_HTTP_TOKEN?.trim() || undefined;
 const FULL_TOOLS = process.env.GBRAIN_MCP_FULL_TOOLS === '1' || process.env.GBRAIN_MCP_FULL_TOOLS === 'true';
-const SLIM_CORE_OPS = new Set(['get_page', 'put_page', 'search']);
+const SCENT_TOOLS = process.env.GBRAIN_SCENT_TOOLS === '1' || process.env.GBRAIN_SCENT_TOOLS === 'true';
+const SLIM_CORE_OPS = new Set([
+  'get_page',
+  'put_page',
+  'search',
+  ...(SCENT_TOOLS ? ['scent_sniff'] : []),
+]);
 const MAX_OP_RESULT_CHARS = Math.max(500, parseInt(process.env.GBRAIN_MAX_RESULT_CHARS || '6000', 10));
 
 function getExposedOperations(): Operation[] {

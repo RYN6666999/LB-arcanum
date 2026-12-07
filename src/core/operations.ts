@@ -1305,6 +1305,56 @@ const find_orphans: Operation = {
   cliHints: { name: 'orphans', hidden: true },
 };
 
+// --- Information Scent (SPEC-0005 M2-B) ---
+
+const scent_sniff: Operation = {
+  name: 'scent_sniff',
+  description:
+    'Lightweight (<3KB) Information Scent index lookup. Returns top-K candidate slugs, proximal cues, scent bridges, and patch-switching evict_slugs without loading full page bodies.',
+  params: {
+    query: {
+      type: 'string',
+      required: true,
+      description: 'Search intent or current topic query',
+    },
+    active_slugs: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Currently loaded context slugs to evaluate for patch-switching eviction',
+    },
+    allowed_namespaces: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Fail-closed namespace allowlist (defaults to ["public"])',
+    },
+    limit: {
+      type: 'number',
+      description: 'Max candidate cards to return (default: 5, cap: 10)',
+    },
+    include_superseded: {
+      type: 'boolean',
+      description: 'Include SUPERSEDED pages in candidates (default: false)',
+    },
+  },
+  handler: async (ctx, p) => {
+    const q = typeof p.query === 'string' ? p.query.trim() : '';
+    if (!q) {
+      throw new OperationError('invalid_params', 'query must be a non-empty string');
+    }
+    const { scentSniff } = await import('./scent/sniff.ts');
+    return scentSniff(ctx.engine, {
+      query: q,
+      activeSlugs: Array.isArray(p.active_slugs) ? (p.active_slugs as string[]) : undefined,
+      allowedNamespaces: Array.isArray(p.allowed_namespaces)
+        ? (p.allowed_namespaces as string[])
+        : ['public'],
+      limit: typeof p.limit === 'number' ? p.limit : undefined,
+      includeSuperseded: p.include_superseded === true,
+    });
+  },
+  cliHints: { name: 'scent-sniff', hidden: true },
+};
+
 // --- Exports ---
 
 export const operations: Operation[] = [
@@ -1335,6 +1385,8 @@ export const operations: Operation[] = [
   pause_job, resume_job, replay_job, send_job_message,
   // Orphans
   find_orphans,
+  // Information Scent (SPEC-0005)
+  scent_sniff,
 ];
 
 export const operationsByName = Object.fromEntries(

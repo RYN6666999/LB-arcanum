@@ -18,6 +18,8 @@ import {
   computeScentScore,
   getScentRescoreMode,
 } from '../src/core/scent/scorer.ts';
+import { scentSniff, MAX_SNIFF_BYTES } from '../src/core/scent/sniff.ts';
+import { operationsByName } from '../src/core/operations.ts';
 import { DEFAULT_SCENT_CONFIG, type PageScentRecord } from '../src/core/scent/types.ts';
 import type { SearchResult } from '../src/core/types.ts';
 
@@ -268,6 +270,78 @@ describe('SPEC-0005 M1 + M2-A: Information Scent Engine', () => {
     expect(rEnforce[0].slug).toBe('projects/scent-v2');
     expect(rEnforce[1].slug).toBe('projects/scent-v1-old');
     expect(rEnforce[1].score).toBeCloseTo(0.9 * 0.15, 5);
+  });
+
+  test('M2-B: scentSniff enforces <3KB cap, Patch Switching eviction, and Fail-Closed ACL', async () => {
+    await engine.putPage('security/seatbelt-sandbox', {
+      type: 'concept',
+      title: 'Seatbelt 沙盒權限防護',
+      compiled_truth: 'A'.repeat(10_000),
+    });
+    await engine.putPage('hardware/glass-5d-base', {
+      type: 'project',
+      title: '5D 石英玻璃與免費感應底座',
+      compiled_truth: 'B'.repeat(10_000),
+    });
+
+    const staleDate = new Date(Date.now() - 120 * 86_400_000).toISOString();
+    await upsertPageScent(engine, {
+      slug: 'security/seatbelt-sandbox',
+      namespace: 'public',
+      status: 'ACTIVE',
+      proximal_cues: ['Seatbelt', '沙盒權限', 'localhost:4242'],
+      base_importance: 0.4,
+      empathy_weight: 0.4,
+      historical_gain: 0.3,
+    });
+    // Age seatbelt-sandbox so topic switch drops below 0.42 threshold
+    await engine.executeRaw(
+      `UPDATE page_scents SET last_hit_at = $1 WHERE page_id = (SELECT id FROM pages WHERE slug = $2)`,
+      [staleDate, 'security/seatbelt-sandbox'],
+    );
+
+    await upsertPageScent(engine, {
+      slug: 'hardware/glass-5d-base',
+      namespace: 'public',
+      status: 'ACTIVE',
+      proximal_cues: ['5D石英玻璃', '免費底座', 'WORM', '逝者數位孿生'],
+      scent_bridges: ['projects/scent-v2'],
+      base_importance: 0.95,
+      empathy_weight: 0.95,
+      historical_gain: 0.9,
+    });
+
+    const res = await scentSniff(engine, {
+      query: '5D石英玻璃與免費底座規劃',
+      activeSlugs: ['security/seatbelt-sandbox', 'projects/scent-v1-old', 'private/secret-vault'],
+      allowedNamespaces: ['public'],
+      limit: 5,
+    });
+
+    // Gate 1: Hard < 3KB payload cap, never includes full compiled_truth
+    expect(res.bytes).toBeLessThanOrEqual(MAX_SNIFF_BYTES);
+    expect(JSON.stringify(res)).not.toContain('AAAA');
+    expect(res.candidates[0].slug).toBe('hardware/glass-5d-base');
+
+    // Gate 2: Patch switching evicts low-scent topic + SUPERSEDED + unauthorized slug in 1 turn
+    expect(res.evict_slugs).toContain('security/seatbelt-sandbox');
+    expect(res.evict_slugs).toContain('projects/scent-v1-old');
+    expect(res.evict_slugs).toContain('private/secret-vault');
+
+    // Gate 4: SUPERSEDED excluded by default & private namespace never leaked
+    const slugsReturned = res.candidates.map(c => c.slug);
+    expect(slugsReturned).not.toContain('projects/scent-v1-old');
+    expect(slugsReturned).not.toContain('private/secret-vault');
+
+    // Operations contract check
+    const op = operationsByName['scent_sniff'];
+    expect(op).toBeDefined();
+    const opResult = (await op.handler(
+      { engine, config: {} as any, remote: true },
+      { query: '5D石英玻璃', allowed_namespaces: ['public'], limit: 3 },
+    )) as Awaited<ReturnType<typeof scentSniff>>;
+    expect(opResult.candidates[0].slug).toBe('hardware/glass-5d-base');
+    expect(opResult.bytes).toBeLessThanOrEqual(MAX_SNIFF_BYTES);
   });
 
   test('L3 Rollback: dropScentTables removes sidecars without harming core pages', async () => {
