@@ -272,6 +272,43 @@ const put_page: Operation = {
     }
 
     if (ctx.dryRun) return { dry_run: true, action: 'put_page', slug: p.slug };
+
+    // SPEC-0005 M3: AUDN pre-write gate (GBRAIN_AUDN_MODE=off|shadow|enforce, default off).
+    let audnSummary:
+      | { mode: string; action: string; reason: string; superseded_count?: number }
+      | undefined;
+    let audnDecision: Awaited<ReturnType<typeof import('./scent/audn-gate.ts').evaluateAudnPreWrite>> | undefined;
+    const { getAudnMode, evaluateAudnPreWrite, applyAudnPostWrite } = await import('./scent/audn-gate.ts');
+    const audnMode = getAudnMode();
+    if (audnMode !== 'off') {
+      audnDecision = await evaluateAudnPreWrite(ctx.engine, {
+        slug,
+        content: p.content as string,
+        actor: ctx.remote ? 'remote-mcp' : 'local-cli',
+        mode: audnMode,
+      });
+      audnSummary = {
+        mode: audnDecision.mode,
+        action: audnDecision.action,
+        reason: audnDecision.reason,
+      };
+      if (!audnDecision.allowWrite) {
+        if (audnDecision.action === 'QUARANTINE') {
+          throw new OperationError(
+            'permission_denied',
+            `AUDN gate quarantined suspected prompt injection (${audnDecision.reason})`,
+          );
+        }
+        return {
+          slug,
+          status: 'skipped_audn_none',
+          chunks: 0,
+          content_hash: '',
+          audn: audnSummary,
+        };
+      }
+    }
+
     // Skip embedding when no OpenAI key is configured. importFromContent's existing
     // try/catch around embed only catches; without a key the OpenAI client would
     // attempt 5 retries with exponential backoff (up to ~2 minutes total) before
@@ -356,6 +393,22 @@ const put_page: Operation = {
       // Non-fatal; never blocks put_page.
     }
 
+    // SPEC-0005 M3: Post-write sidecar sync (non-blocking).
+    if (audnDecision && audnMode !== 'off') {
+      try {
+        const post = await applyAudnPostWrite(ctx.engine, {
+          slug: result.slug,
+          content: p.content as string,
+          decision: audnDecision,
+        });
+        if (audnSummary && post.supersededCount > 0) {
+          audnSummary.superseded_count = post.supersededCount;
+        }
+      } catch {
+        // Non-fatal; never blocks put_page.
+      }
+    }
+
     return {
       slug: result.slug,
       status: result.status === 'imported' ? 'created_or_updated' : result.status,
@@ -364,6 +417,7 @@ const put_page: Operation = {
       ...(autoLinks ? { auto_links: autoLinks } : {}),
       ...(autoTimeline ? { auto_timeline: autoTimeline } : {}),
       ...(writerLint ? { writer_lint: writerLint } : {}),
+      ...(audnSummary ? { audn: audnSummary } : {}),
     };
   },
   cliHints: { name: 'put', positional: ['slug'], stdin: 'content' },
