@@ -492,6 +492,44 @@ export const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_cycle_locks_ttl ON gbrain_cycle_locks(ttl_expires_at);
     `,
   },
+  {
+    version: 17,
+    name: 'information_scent_tables',
+    // SPEC-0005 M1: Additive sidecar tables for Information Scent indexing & AUDN quarantine.
+    // Zero-mutation on core tables (pages/content_chunks/links). Rollback L3:
+    //   DROP TABLE IF EXISTS scent_quarantine, page_scents CASCADE;
+    sql: `
+      CREATE TABLE IF NOT EXISTS page_scents (
+        page_id            INTEGER PRIMARY KEY REFERENCES pages(id) ON DELETE CASCADE,
+        namespace          TEXT        NOT NULL DEFAULT 'public',
+        status             TEXT        NOT NULL DEFAULT 'ACTIVE'
+                                       CHECK (status IN ('ACTIVE', 'SUPERSEDED', 'COLD')),
+        superseded_by_slug TEXT,
+        proximal_cues      JSONB       NOT NULL DEFAULT '[]',
+        scent_bridges      JSONB       NOT NULL DEFAULT '[]',
+        base_importance    REAL        NOT NULL DEFAULT 0.50,
+        empathy_weight     REAL        NOT NULL DEFAULT 0.50,
+        historical_gain    REAL        NOT NULL DEFAULT 0.50,
+        hit_count          INTEGER     NOT NULL DEFAULT 0,
+        last_hit_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      CREATE INDEX IF NOT EXISTS idx_page_scents_ns_status ON page_scents(namespace, status);
+      CREATE INDEX IF NOT EXISTS idx_page_scents_last_hit  ON page_scents(last_hit_at DESC);
+
+      CREATE TABLE IF NOT EXISTS scent_quarantine (
+        id             SERIAL PRIMARY KEY,
+        target_slug    TEXT        NOT NULL,
+        actor          TEXT        NOT NULL DEFAULT 'unknown',
+        verdict        TEXT        NOT NULL CHECK (verdict IN ('NONE', 'SUSPECT_POISON', 'CONFLICT')),
+        reason         TEXT        NOT NULL,
+        payload_hash   TEXT        NOT NULL,
+        raw_payload    JSONB       NOT NULL DEFAULT '{}',
+        reviewed       BOOLEAN     NOT NULL DEFAULT FALSE,
+        created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+    `,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.length > 0

@@ -16,6 +16,8 @@ import { embed } from '../embedding.ts';
 import { dedupResults } from './dedup.ts';
 import { sentenceSig, ternaryCosine, charOverlapScore } from './ternary.ts';
 import { autoDetectDetail } from './intent.ts';
+import { getScentsForSlugs } from '../scent/store.ts';
+import { applyScentRescore, getScentRescoreMode } from '../scent/scorer.ts';
 import { readFileSync } from 'fs';
 import { homedir } from 'os';
 
@@ -335,6 +337,10 @@ export async function hybridSearch(
         applyBacklinkBoost(keywordResults, counts);
         applyFrontmatterBoost(keywordResults, fmBoosts);
         applyTagBoost(keywordResults, tagsMap);
+        if (getScentRescoreMode() !== 'off') {
+          const scentMap = await getScentsForSlugs(engine, slugs);
+          applyScentRescore(keywordResults, query, scentMap);
+        }
         keywordResults.sort((a, b) => b.score - a.score);
       } catch {
         // Boost failure is non-fatal: keep unboosted ranking.
@@ -415,6 +421,10 @@ export async function hybridSearch(
       applyBacklinkBoost(fused, counts);
       applyFrontmatterBoost(fused, fmBoosts);
       applyTagBoost(fused, tagsMap);
+      if (getScentRescoreMode() !== 'off') {
+        const scentMap = await getScentsForSlugs(engine, slugs);
+        applyScentRescore(fused, query, scentMap);
+      }
       fused.sort((a, b) => b.score - a.score);
     } catch {
       // Boost failure is non-fatal: keep blended cosine ranking.
