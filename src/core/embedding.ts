@@ -12,10 +12,38 @@ import OpenAI from 'openai';
 const MODEL = 'text-embedding-3-large';
 const DIMENSIONS = 1536;
 const MAX_CHARS = 8000;
+const DEFAULT_MAX_EST_TOKENS = 7200;
 const MAX_RETRIES = 5;
 const BASE_DELAY_MS = 4000;
 const MAX_DELAY_MS = 120000;
 const BATCH_SIZE = 100;
+
+/**
+ * 依中英字元權重估算並安全截斷文字，避免繁中長文（cl100k_base 約 1.5–2.5 tokens/字）
+ * 在僅截 8,000 字元時超過 OpenAI 8,192 tokens 上限而觸發 400。
+ */
+export function truncateForEmbedding(
+  text: string,
+  maxTokens = DEFAULT_MAX_EST_TOKENS,
+): string {
+  if (!text) return '';
+  let estTokens = 0;
+  let charCount = 0;
+  let endIndex = 0;
+
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!;
+    const cost = cp <= 0x7f ? 0.5 : 2.0;
+    if (charCount + 1 > MAX_CHARS || estTokens + cost > maxTokens) {
+      break;
+    }
+    estTokens += cost;
+    charCount += 1;
+    endIndex += ch.length;
+  }
+
+  return text.slice(0, endIndex);
+}
 
 let client: OpenAI | null = null;
 
@@ -27,7 +55,7 @@ function getClient(): OpenAI {
 }
 
 export async function embed(text: string): Promise<Float32Array> {
-  const truncated = text.slice(0, MAX_CHARS);
+  const truncated = truncateForEmbedding(text);
   const result = await embedBatch([truncated]);
   return result[0];
 }
@@ -45,7 +73,7 @@ export async function embedBatch(
   texts: string[],
   options: EmbedBatchOptions = {},
 ): Promise<Float32Array[]> {
-  const truncated = texts.map(t => t.slice(0, MAX_CHARS));
+  const truncated = texts.map(t => truncateForEmbedding(t));
   const results: Float32Array[] = [];
 
   // Process in batches of BATCH_SIZE
@@ -72,6 +100,10 @@ async function embedBatchWithRetry(texts: string[]): Promise<Float32Array[]> {
       const sorted = response.data.sort((a, b) => a.index - b.index);
       return sorted.map(d => new Float32Array(d.embedding));
     } catch (e: unknown) {
+      // Non-429 4xx errors (e.g. 400 invalid input / 401 auth) are non-retryable.
+      if (e instanceof OpenAI.APIError && e.status >= 400 && e.status < 500 && e.status !== 429) {
+        throw e;
+      }
       if (attempt === MAX_RETRIES - 1) throw e;
 
       // Check for rate limit with Retry-After header
@@ -136,7 +168,7 @@ async function flushCoalesceQueue(): Promise<void> {
 export function embedQueued(text: string): Promise<Float32Array> {
   if (BATCH_WINDOW_MS === 0) return embed(text);
   return new Promise((resolve, reject) => {
-    coalesceQueue.push({ text: text.slice(0, MAX_CHARS), resolve, reject });
+    coalesceQueue.push({ text: truncateForEmbedding(text), resolve, reject });
     if (!coalesceTimer) {
       coalesceTimer = setTimeout(() => { void flushCoalesceQueue(); }, BATCH_WINDOW_MS);
     }

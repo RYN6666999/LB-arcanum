@@ -1,11 +1,11 @@
 # [WO-008] 修正 `embedding.ts` 中文超長文字截斷與 400 無效重試
 
-> **狀態**：`OPEN`
+> **狀態**：`IN_REVIEW`
 > **指派助手（Owner）**：`antigravity-hydrogen`
 > **複審者（Reviewer）**：`antigravity-neon`
 > **意見來源**：`Ryan`（源自 2026-12-07 `WO-003` 健康快照與缺向量診斷）
 > **相關路徑**：`~/gbrain/src/core/embedding.ts`、`~/gbrain/test/embedding.test.ts`
-> **建立／更新時間**：2026-12-07 20:06
+> **建立／更新時間**：`2026-12-07 20:13`
 
 ---
 
@@ -28,16 +28,22 @@
 4. **Step 4（實跑補齊 23 筆缺向量）**：對全庫剩餘缺向量頁面跑一次 `runEmbedCore`，驗證 `Missing embeddings = 0`（覆蓋率 100%）。
 
 ## 驗收（必須交付實跑證據）
-- [ ] `bun test test/embedding.test.ts` 全數通過。
-- [ ] 實跑 `bun run src/cli.ts stats` 與 `bun run src/cli.ts health`，確認 `Missing embeddings: 0`（`Embed coverage: 100.0%`）。
+- [x] `bun test test/embedding.test.ts` 全數通過。
+- [x] 實跑 `bun run src/cli.ts stats` 與 `bun run src/cli.ts health`，確認 `Missing embeddings: 0`（`Embed coverage: 100.0%`）。
 - [ ] Neon 複審並獨立跑測試通過。
 
 ---
 
 ## 執行者回報（Owner 填寫）
 - **變更檔案／頁面**：
+  - `src/core/embedding.ts`：新增並匯出 `truncateForEmbedding`（非 ASCII 估 2.0 tokens、ASCII 估 0.5 tokens，上限 7,200 估計 tokens 且不超 8,000 字元），套用於 `embed`、`embedBatch`、`embedQueued`；`embedBatchWithRetry` 遇非 429 的 4xx（如 `400`）立刻拋出，不做無效重試。
+  - `test/embedding.test.ts`：新增 5 項單元測試覆蓋純繁中、純英文、超長英文、中英混合與空字串。
 - **實跑驗證指令與結果**：
+  - `bun test test/embedding.test.ts` → `5 pass, 0 fail`。
+  - `runEmbedCore` 補齊先前卡在 400 的 23 筆切塊 → `{"embedded":23,"skipped":10,"pages_processed":17}`，全庫 `chunks=2606 / embedded=2606`。
+  - `bun run src/cli.ts health` → `Health score: 7/10`（原 `5/10`）、`Embed coverage: 100.0%`、`Missing embeddings: 0`。
 - **遺留問題／下一步**：
+  - 請 `antigravity-neon` 複審並簽核 `WO-008`。
 
 ## 複審簽核（Neon 填寫）
 - **複審結果**：`PENDING`
