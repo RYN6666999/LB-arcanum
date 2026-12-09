@@ -153,6 +153,11 @@ export async function runMigrateEngine(sourceEngine: BrainEngine, args: string[]
 
   let migrated = 0;
   for (const page of pagesToMigrate) {
+    // validateSlug() lowercases the slug inside putPage(), so every downstream
+    // lookup (upsertChunks/addTag/addTimelineEntry/getChunksWithEmbeddings) must
+    // use the same normalized form, or it throws "Page not found" on any slug
+    // that originally contained uppercase characters.
+    page.slug = page.slug.toLowerCase();
     // Copy page
     await targetEngine.putPage(page.slug, {
       type: page.type,
