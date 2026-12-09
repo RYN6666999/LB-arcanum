@@ -1,7 +1,5 @@
-import { SQL } from 'bun';
-import fs from 'fs';
-import os from 'os';
-import path from 'path';
+import { loadConfig, toEngineConfig } from './config.ts';
+import { createEngine } from './engine-factory.ts';
 
 export interface RecallResultV3 {
   query: string;
@@ -61,18 +59,20 @@ function cleanExcerpt(body: string, maxLen = 240): string {
     .slice(0, maxLen);
 }
 
-function resolveDatabaseUrl(): string {
-  if (process.env.DATABASE_URL) return process.env.DATABASE_URL;
-  const configPath = path.join(os.homedir(), '.gbrain', 'config.json');
-  const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-  if (!cfg.database_url) {
-    throw new Error(`database_url not found in ${configPath}`);
-  }
-  return cfg.database_url;
-}
+/**
+ * Thin adapter so recall's SQL reads work on any engine.
+ * PostgresEngine.executeRaw delegates to bun's unsafe(); PgliteEngine to db.query().
+ * Tagged-template call sites are rewritten as (sql, params) pairs.
+ *
+ * T defaults to `any` (not Record<string, unknown>) so the loosely-typed row
+ * access in this file keeps working — matches what bun's unsafe() returned.
+ */
+type RawQueryable = {
+  executeRaw<T = any>(sql: string, params?: unknown[]): Promise<T[]>;
+};
 
 export async function runRecall(
-  db: SQL,
+  db: RawQueryable,
   query: string,
   limit = 5,
   fullMode = false,
@@ -126,7 +126,7 @@ export async function runRecall(
       })
       .join(' OR ');
 
-    const lexRows = await db.unsafe(`
+    const lexRows = await db.executeRaw(`
       SELECT
         p.id,
         p.slug,
@@ -151,9 +151,9 @@ export async function runRecall(
     const topNonRed = lexRows.find((r: any) => r.conf !== 'red') || lexRows[0];
     if (topNonRed) {
       const anchorId = Number(topNonRed.id);
-      const vecExpanded = await db`
+      const vecExpanded = await db.executeRaw(`
         WITH anchor AS (
-          SELECT embedding FROM content_chunks WHERE page_id = ${anchorId} AND chunk_index = 0 AND embedding IS NOT NULL LIMIT 1
+          SELECT embedding FROM content_chunks WHERE page_id = $1 AND chunk_index = 0 AND embedding IS NOT NULL LIMIT 1
         )
         SELECT p.slug, COALESCE(m.confidence, 'yellow') AS conf,
                ROUND((1 - (cc.embedding <=> anchor.embedding))::numeric, 4) AS sim
@@ -161,11 +161,11 @@ export async function runRecall(
         JOIN pages p ON p.id = cc.page_id
         LEFT JOIN gb_page_meta m ON m.page_id = p.id
         WHERE cc.chunk_index = 0 AND cc.embedding IS NOT NULL
-          AND p.id <> ${anchorId}
+          AND p.id <> $1
           AND p.slug NOT LIKE 'atlas/%' AND p.slug NOT LIKE 'gbrain/%'
         ORDER BY cc.embedding <=> anchor.embedding
         LIMIT 6
-      `;
+      `, [anchorId]);
       for (const v of vecExpanded) {
         const mult = v.conf === 'red' ? 0.4 : 1.8;
         const boost = Number(v.sim) * mult;
@@ -176,8 +176,10 @@ export async function runRecall(
 
   let canaryPendingCount = 0;
   try {
-    const [{ cnt }] = await db`SELECT COUNT(*)::int AS cnt FROM gb_canary_queue WHERE status = 'pending'`;
-    canaryPendingCount = Number(cnt || 0);
+    const [cntRow] = await db.executeRaw<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM gb_canary_queue WHERE status = 'pending'`,
+    );
+    canaryPendingCount = Number(cntRow?.cnt || 0);
   } catch {
     canaryPendingCount = 0;
   }
@@ -200,7 +202,7 @@ export async function runRecall(
   }
 
   const slugListSql = topSlugs.map(s => `'${s.replace(/'/g, "''")}'`).join(',');
-  const seedRows = await db.unsafe(`
+  const seedRows = await db.executeRaw(`
     SELECT p.id, p.slug, p.title, p.type, COALESCE(p.compiled_truth, '') AS body,
            COALESCE(m.confidence, 'yellow') AS confidence,
            COALESCE(m.l0_abstract, '') AS l0,
@@ -248,7 +250,7 @@ export async function runRecall(
   let pinnedContext: RecallResultV3['pinnedContext'] = [];
   if (activeDomains.size > 0) {
     const domSql = [...activeDomains].map(d => `'${d.replace(/'/g, "''")}'`).join(',');
-    const pinRows = await db.unsafe(`
+    const pinRows = await db.executeRaw(`
       SELECT p.id, p.slug, p.title, m.domain_slug, m.l0_abstract
       FROM gb_page_meta m
       JOIN pages p ON p.id = m.page_id
@@ -265,7 +267,7 @@ export async function runRecall(
     }));
   }
 
-  const hopRows = await db.unsafe(`
+  const hopRows = await db.executeRaw(`
     SELECT
       l.id AS link_id,
       CASE WHEN l.from_page_id IN (${seedIdsSql}) THEN l.from_page_id ELSE l.to_page_id END AS seed_id,
@@ -345,13 +347,13 @@ export async function runRecall(
   if (!opts?.readOnly) {
     const activatedLinkIds = [...new Set(topAssocRaw.flatMap(a => a.linkIds))];
     await Promise.all([
-      db.unsafe(`
+      db.executeRaw(`
         UPDATE gb_page_meta
         SET hit_count = hit_count + 1, last_hit_at = NOW()
         WHERE page_id IN (${seedIdsSql})
       `),
       activatedLinkIds.length > 0
-        ? db.unsafe(`
+        ? db.executeRaw(`
             UPDATE gb_link_weights
             SET weight = LEAST(3.0, weight + 0.08),
                 hit_count = hit_count + 1,
@@ -373,15 +375,18 @@ export async function runRecall(
 
   const macroHubs: RecallResultV3['macroHubs'] = [];
   for (const hSlug of topHubSlugs) {
-    const [hubInfo] = await db`
+    const [hubInfo] = await db.executeRaw<{ id: number; slug: string; title: string; domain_slug: string | null }>(
+      `
       SELECT h.id, h.slug, h.title, parent.slug AS domain_slug
       FROM pages h
       LEFT JOIN links pl ON pl.from_page_id = h.id AND pl.link_type = 'belongs_to'
       LEFT JOIN pages parent ON parent.id = pl.to_page_id
-      WHERE h.slug = ${hSlug}
-    `;
+      WHERE h.slug = $1
+    `,
+      [hSlug],
+    );
     if (!hubInfo) continue;
-    const sibs = await db.unsafe(`
+    const sibs = await db.executeRaw(`
       SELECT p.slug, p.title
       FROM links l
       JOIN pages p ON p.id = l.from_page_id
@@ -471,12 +476,27 @@ export function formatRecallText(res: RecallResultV3, opts?: { deep?: boolean })
 
 export async function recallQuery(
   query: string,
-  opts?: { limit?: number; full?: boolean; readOnly?: boolean },
+  opts?: { limit?: number; full?: boolean; readOnly?: boolean; engine?: RawQueryable },
 ): Promise<RecallResultV3> {
-  const db = new SQL(resolveDatabaseUrl());
+  // Reuse the caller's engine when given (MCP connector already holds the
+  // PGLite lock). Opening a second connection here would deadlock against the
+  // very process we are running inside.
+  if (opts?.engine) {
+    return runRecall(opts.engine, query, opts.limit ?? 5, opts.full ?? false, {
+      readOnly: opts.readOnly,
+    });
+  }
+
+  const cfg = loadConfig();
+  if (!cfg) throw new Error('No gbrain config found. Run: gbrain init');
+  const engineCfg = toEngineConfig(cfg);
+  const engine = await createEngine(engineCfg);
+  await engine.connect(engineCfg);
   try {
-    return await runRecall(db, query, opts?.limit ?? 5, opts?.full ?? false, { readOnly: opts?.readOnly });
+    return await runRecall(engine, query, opts?.limit ?? 5, opts?.full ?? false, {
+      readOnly: opts?.readOnly,
+    });
   } finally {
-    await db.close();
+    await engine.disconnect();
   }
 }

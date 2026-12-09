@@ -4,6 +4,7 @@ import os from 'os';
 import path from 'path';
 import type { McpToolDef } from './tool-defs.ts';
 import { recallQuery, formatRecallText } from '../core/recall.ts';
+import type { BrainEngine } from '../core/engine.ts';
 
 const WM_SCRIPT = process.env.WORK_MEMORY_SCRIPT
   || path.join(os.homedir(), 'Projects', 'work-memory', 'scripts', 'wm');
@@ -96,6 +97,7 @@ export function isBrainExtraTool(name: string): boolean {
 export async function callBrainExtraTool(
   name: string,
   params: Record<string, unknown>,
+  engine?: BrainEngine,
 ): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
   try {
     if (name === 'gbrain_recall') {
@@ -110,7 +112,7 @@ export async function callBrainExtraTool(
       const maxChars = typeof params.max_chars === 'number'
         ? Math.max(400, Math.min(20000, Math.floor(params.max_chars)))
         : 2500;
-      const res = await recallQuery(query, { limit, full, readOnly });
+      const res = await recallQuery(query, { limit, full, readOnly, engine });
       let text = params.format === 'json'
         ? JSON.stringify(res)
         : formatRecallText(res, { deep });

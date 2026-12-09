@@ -83,7 +83,7 @@ function createConnectorMcpServer(engine: BrainEngine): Server {
     const safeParams = (params || {}) as Record<string, unknown>;
 
     if (isBrainExtraTool(name)) {
-      return callBrainExtraTool(name, safeParams);
+      return callBrainExtraTool(name, safeParams, engine);
     }
 
     const op = operations.find(o => o.name === name);
@@ -152,6 +152,7 @@ async function main() {
   Bun.serve({
     port: PORT,
     hostname: HOST,
+    idleTimeout: 120,
     async fetch(req) {
       const url = new URL(req.url);
       const p = url.pathname;

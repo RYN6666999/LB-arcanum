@@ -19,7 +19,11 @@ import { join } from 'path';
 
 const LOCK_DIR_NAME = '.gbrain-lock';
 const LOCK_FILE = 'lock';
-const STALE_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes — embed jobs can be long
+// NOTE: there is deliberately no age-based staleness threshold any more.
+// A lock is stale only when its owner PID is dead. A long-lived `gbrain mcp`
+// daemon legitimately holds the lock for days; force-stealing it by age
+// corrupts the PGLite heap ("unexpected chunk number N for toast value ...").
+// 2026-12-10 incident. Use `gbrain-exclusive` to yield the lock deliberately.
 
 export interface LockHandle {
   lockDir: string;
@@ -73,18 +77,13 @@ export async function acquireLock(dataDir: string | undefined, opts?: { timeoutM
       try {
         const lockData = JSON.parse(readFileSync(lockPath, 'utf-8'));
         const lockPid = lockData.pid as number;
-        const lockTime = lockData.acquired_at as number;
 
         // Is the locking process still alive?
         if (!isProcessAlive(lockPid)) {
           // Stale lock — clean it up
           try { rmSync(lockDir, { recursive: true, force: true }); } catch { /* race condition, try again */ }
-        } else if (Date.now() - lockTime > STALE_THRESHOLD_MS) {
-          // Lock held for too long — assume stale (e.g., process hung)
-          // Still alive but probably stuck — force remove
-          try { rmSync(lockDir, { recursive: true, force: true }); } catch { /* race condition */ }
         } else {
-          // Lock is held by a live process — wait and retry
+          // Lock is held by a live process — wait and retry. Never steal by age.
           await new Promise(r => setTimeout(r, 1000));
           continue;
         }

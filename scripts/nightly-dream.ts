@@ -24,7 +24,6 @@ const CANARY_SCAN_PATH = path.join(
   "Library/Mobile Documents/iCloud~md~obsidian/Documents/Fun/自媒體儀表板/gb-xray/canary-scan.ts"
 );
 const RW_MATRIX_PATH = path.join(HOME, "gbrain/scripts/gen-rw-matrix.ts");
-const GBRAIN_BIN = path.join(HOME, ".bun/bin/gbrain");
 const BUN_BIN = "/opt/homebrew/bin/bun";
 
 const MAX_NEW_LINKS_PER_NIGHT = 20;
@@ -97,8 +96,20 @@ async function weaveSemanticLinks(db: { unsafe: (s: string) => Promise<any[]>; q
   return created;
 }
 
+async function ensureOpenAiKey(): Promise<void> {
+  if (process.env.OPENAI_API_KEY) return;
+  try {
+    const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+    if (cfg.openai_api_key) {
+      process.env.OPENAI_API_KEY = String(cfg.openai_api_key);
+    }
+  } catch { /* 留給下游報錯 */ }
+}
+
 async function main() {
   const t0 = Date.now();
+  // cron 環境沒有 .zshrc 的 Keychain export，embed 會因缺 key 全數失敗。
+  await ensureOpenAiKey();
   const errors: string[] = [];
   let embeddedOk = false;
   let linksCreated = 0;
@@ -107,7 +118,9 @@ async function main() {
 
   // 1. 補齊缺漏向量
   try {
-    const embProc = Bun.spawnSync([GBRAIN_BIN, "embed", "--stale"], {
+    // 預編譯 binary（~/.bun/bin/gbrain）在 PGLite 上會噴
+    // "ENOENT: /$bunfs/root/pglite.data"，必須走 bun run src/cli.ts。
+    const embProc = Bun.spawnSync([BUN_BIN, "run", path.join(HOME, "gbrain/src/cli.ts"), "embed", "--stale"], {
       stdout: "pipe",
       stderr: "pipe",
     });
