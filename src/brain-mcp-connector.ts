@@ -149,7 +149,7 @@ async function main() {
 
   const totalTools = getExposedOperations().length + BRAIN_EXTRA_TOOL_DEFS.length;
 
-  Bun.serve({
+  const server = Bun.serve({
     port: PORT,
     hostname: HOST,
     idleTimeout: 120,
@@ -215,6 +215,32 @@ async function main() {
   });
 
   console.error(`[gbrain-mcp-connector] listening on http://${HOST}:${PORT} (public: ${PUBLIC_URL}, tools: ${totalTools})`);
+
+  // Graceful shutdown: launchctl bootout sends SIGTERM. Without this handler the
+  // process vanishes and PGLite never checkpoints, leaving a half-written WAL that
+  // the next start crashes on (observed 2026-12-11). Always disconnect the engine.
+  let closing = false;
+  const shutdown = async (sig: string) => {
+    if (closing) return;
+    closing = true;
+    console.error(`[gbrain-mcp-connector] ${sig} received, closing engine`);
+    const force = setTimeout(() => {
+      console.error('[gbrain-mcp-connector] close timeout, forcing exit');
+      process.exit(1);
+    }, 10_000);
+    force.unref?.();
+    try { server.stop(true); } catch { /* already stopped */ }
+    try {
+      await engine.disconnect();
+      console.error('[gbrain-mcp-connector] engine closed cleanly');
+    } catch (err) {
+      console.error('[gbrain-mcp-connector] engine close failed:', err);
+    }
+    clearTimeout(force);
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
 }
 
 main().catch((err) => {
