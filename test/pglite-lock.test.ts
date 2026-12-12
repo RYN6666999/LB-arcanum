@@ -42,8 +42,8 @@ describe('pglite-lock', () => {
     const lock1 = await acquireLock(TEST_DIR, { timeoutMs: 2000 });
     expect(lock1.acquired).toBe(true);
 
-    // Second lock attempt should timeout
-    await expect(acquireLock(TEST_DIR, { timeoutMs: 1000 })).rejects.toThrow(/Timed out/);
+    // Second lock attempt should time out and report who holds it
+    await expect(acquireLock(TEST_DIR, { timeoutMs: 1000 })).rejects.toThrow(/database is busy/);
 
     await releaseLock(lock1);
   });

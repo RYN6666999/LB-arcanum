@@ -67,8 +67,13 @@ export async function acquireLock(dataDir: string | undefined, opts?: { timeoutM
   // can't derive that across helper boundaries.
   mkdirSync(dataDir as string, { recursive: true });
 
-  const timeoutMs = opts?.timeoutMs ?? 30_000; // 30 second default timeout
+  // Fail fast by default. A CLI that can't get the lock is almost always a
+  // signal that the long-lived daemon owns the DB, so waiting 30s only makes
+  // the user think gbrain hung. The daemon itself opts into a long timeout via
+  // GBRAIN_LOCK_TIMEOUT_MS so it can still ride out a slow predecessor.
+  const timeoutMs = opts?.timeoutMs ?? envLockTimeoutMs();
   const startTime = Date.now();
+  const retryDelayMs = Math.max(10, Math.min(50, Math.floor(timeoutMs / 4) || 10));
 
   while (Date.now() - startTime < timeoutMs) {
     // Check for stale lock first
@@ -84,7 +89,7 @@ export async function acquireLock(dataDir: string | undefined, opts?: { timeoutM
           try { rmSync(lockDir, { recursive: true, force: true }); } catch { /* race condition, try again */ }
         } else {
           // Lock is held by a live process — wait and retry. Never steal by age.
-          await new Promise(r => setTimeout(r, 1000));
+          await new Promise(r => setTimeout(r, retryDelayMs));
           continue;
         }
       } catch {
@@ -113,24 +118,43 @@ export async function acquireLock(dataDir: string | undefined, opts?: { timeoutM
         const lockPath = join(lockDir, LOCK_FILE);
         try {
           const lockData = JSON.parse(readFileSync(lockPath, 'utf-8'));
-          throw new Error(
-            `GBrain: Timed out waiting for PGLite lock. Process ${lockData.pid} has held it since ${new Date(lockData.acquired_at).toISOString()} (command: ${lockData.command}). ` +
-            `If that process is dead, remove ${lockDir} and try again.`
-          );
+          throw new Error(lockBusyMessage(`process ${lockData.pid} (command: ${lockData.command}) has held it since ${new Date(lockData.acquired_at).toISOString()}`));
         } catch (readErr) {
           if (readErr instanceof Error && readErr.message.startsWith('GBrain')) throw readErr;
-          throw new Error(
-            `GBrain: Timed out waiting for PGLite lock. Remove ${lockDir} and try again.`
-          );
+          throw new Error(lockBusyMessage('another process is using it'));
         }
       }
       // Brief wait before retry
-      await new Promise(r => setTimeout(r, 500));
+      await new Promise(r => setTimeout(r, retryDelayMs));
     }
   }
 
-  // Should not reach here, but just in case
-  throw new Error(`GBrain: Timed out waiting for PGLite lock.`);
+  // Loop expired while another live process still owned the lock.
+  let detail = 'another process is using it';
+  try {
+    const lockData = JSON.parse(readFileSync(join(lockDir, LOCK_FILE), 'utf-8'));
+    detail = `process ${lockData.pid} (command: ${lockData.command}) has held it since ${new Date(lockData.acquired_at).toISOString()}`;
+  } catch { /* lock vanished or unreadable — keep the generic detail */ }
+  throw new Error(lockBusyMessage(detail));
+}
+
+function envLockTimeoutMs(): number {
+  const raw = Number(process.env.GBRAIN_LOCK_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw >= 0 ? raw : 300;
+}
+
+/**
+ * Never tell anyone to delete the lock directory by hand: doing that while a
+ * live process still owns the PGlite heap corrupts it (2026-12-10 incident).
+ * Point at the two safe exits instead.
+ */
+function lockBusyMessage(detail: string): string {
+  return (
+    `GBrain: the database is busy — ${detail}. ` +
+    `If the gbrain daemon is running, it already owns the database and you don't need to do anything: ` +
+    `this command will use it automatically once it is up (check with \`gbrain doctor\`). ` +
+    `Do NOT delete .gbrain-lock by hand; that corrupts the PGlite data directory.`
+  );
 }
 
 /**

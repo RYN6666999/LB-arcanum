@@ -16,18 +16,37 @@ import { VERSION } from './version.ts';
 // Ensure gbrain embedding calls hit OpenAI directly rather than any local proxy
 process.env.OPENAI_BASE_URL = 'https://api.openai.com/v1';
 
+// This process is the long-lived owner of the PGlite directory, so it is the one
+// case where waiting for the lock is correct (a restarting predecessor may still
+// be flushing the heap). One-shot CLI calls keep the fail-fast 300ms default.
+process.env.GBRAIN_LOCK_TIMEOUT_MS ||= '30000';
+
 const PORT = parseInt(process.env.GBRAIN_MCP_PORT || '4242', 10);
 const HOST = process.env.GBRAIN_MCP_HOST || '127.0.0.1';
 const PUBLIC_URL = (process.env.GBRAIN_PUBLIC_URL || `http://127.0.0.1:${PORT}`).replace(/\/+$/, '');
 const STATIC_TOKEN = process.env.GBRAIN_HTTP_TOKEN?.trim() || undefined;
 const FULL_TOOLS = process.env.GBRAIN_MCP_FULL_TOOLS === '1' || process.env.GBRAIN_MCP_FULL_TOOLS === 'true';
 const SCENT_TOOLS = process.env.GBRAIN_SCENT_TOOLS === '1' || process.env.GBRAIN_SCENT_TOOLS === 'true';
-const SLIM_CORE_OPS = new Set([
-  'get_page',
-  'put_page',
-  'search',
-  ...(SCENT_TOOLS ? ['scent_sniff'] : []),
-]);
+// Context budget matters more than completeness here: a personal brain needs
+// read / write / search, not all 42 operations. Every operation stays callable
+// via /local-op (the CLI path) — only the MCP tool *list* is trimmed, so the
+// model never pays for schemas it will not use.
+// Override per-need: GBRAIN_MCP_TOOLS="get_page,search,scent_sniff"
+const SLIM_CORE_OPS = new Set(
+  (process.env.GBRAIN_MCP_TOOLS?.trim()
+    ? process.env.GBRAIN_MCP_TOOLS.split(',').map((s) => s.trim()).filter(Boolean)
+    : [
+        'get_page',
+        'put_page',
+        'search',
+        'list_pages',
+        'delete_page',
+        'get_stats',
+        'get_links',
+        'add_link',
+        ...(SCENT_TOOLS ? ['scent_sniff'] : []),
+      ]),
+);
 const MAX_OP_RESULT_CHARS = Math.max(500, parseInt(process.env.GBRAIN_MAX_RESULT_CHARS || '6000', 10));
 
 function getExposedOperations(): Operation[] {
@@ -172,6 +191,96 @@ async function main() {
 
       const oauthResp = await oauth.handleRequest(req, url);
       if (oauthResp) return oauthResp;
+
+      // Local CLI fast path.
+      //
+      // `gbrain <op>` used to open its own PGLite engine every invocation (~1.0s:
+      // 0.77s open + migrations) while this daemon already holds the DB warm
+      // (~20ms per op). /local-op lets the CLI reuse it. Unlike /mcp this is
+      // loopback-only and runs the operation with ctx.remote = FALSE, so local
+      // CLI semantics (auto-links, auto-timeline, loose upload paths) are
+      // byte-for-byte what they were before — the daemon is just the process
+      // that happens to own the engine.
+      if (p === '/local-op') {
+        if (req.method !== 'POST') {
+          return Response.json({ ok: false, error: { code: 'method', message: 'POST only' } }, { status: 405 });
+        }
+        // Loopback only. Belt and braces: the port is bound to 127.0.0.1, but a
+        // cloudflared tunnel could still reach it, so refuse anything that did
+        // not originate on this machine.
+        const fwd = req.headers.get('x-forwarded-for') || req.headers.get('cf-connecting-ip');
+        if (fwd) {
+          return Response.json(
+            { ok: false, error: { code: 'forbidden', message: 'local-op is loopback-only' } },
+            { status: 403 },
+          );
+        }
+        const authHeader = req.headers.get('Authorization') || '';
+        const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+        if (!(oauth.verifyAccessToken(bearer) || verifyStaticToken(STATIC_TOKEN, bearer))) {
+          return Response.json(
+            { ok: false, error: { code: 'unauthorized', message: 'bearer token required' } },
+            { status: 401 },
+          );
+        }
+        let payload: { op?: string; params?: Record<string, unknown> };
+        try {
+          payload = (await req.json()) as typeof payload;
+        } catch {
+          return Response.json(
+            { ok: false, error: { code: 'bad_request', message: 'invalid JSON body' } },
+            { status: 400 },
+          );
+        }
+        const opName = payload?.op;
+        if (!opName) {
+          return Response.json(
+            { ok: false, error: { code: 'bad_request', message: 'op is required' } },
+            { status: 400 },
+          );
+        }
+        const op = operations.find((o) => o.name === opName);
+        if (!op) {
+          return Response.json(
+            { ok: false, error: { code: 'unknown_op', message: `Unknown operation: ${opName}` } },
+            { status: 404 },
+          );
+        }
+        const safeParams = (payload.params || {}) as Record<string, unknown>;
+        const validationError = validateParams(op, safeParams);
+        if (validationError) {
+          return Response.json(
+            { ok: false, error: { code: 'invalid_params', message: validationError } },
+            { status: 400 },
+          );
+        }
+        const localCtx: OperationContext = {
+          engine,
+          config: loadConfig() || { engine: 'postgres' },
+          logger: {
+            info: (msg: string) => process.stderr.write(`[info] ${msg}\n`),
+            warn: (msg: string) => process.stderr.write(`[warn] ${msg}\n`),
+            error: (msg: string) => process.stderr.write(`[error] ${msg}\n`),
+          },
+          dryRun: !!safeParams.dry_run,
+          remote: false,
+        };
+        try {
+          const result = await op.handler(localCtx, safeParams);
+          // No truncation here: a local CLI caller is trusted and formatResult()
+          // needs the whole object (get_page would render a cut-off page).
+          return Response.json({ ok: true, result });
+        } catch (e: unknown) {
+          if (e instanceof OperationError) {
+            return Response.json({ ok: false, error: e.toJSON() }, { status: 200 });
+          }
+          const msg = e instanceof Error ? e.message : String(e);
+          return Response.json(
+            { ok: false, error: { code: 'handler_error', message: msg } },
+            { status: 200 },
+          );
+        }
+      }
 
       if (p === '/mcp') {
         if (req.method === 'OPTIONS') {
