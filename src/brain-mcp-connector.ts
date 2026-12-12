@@ -9,7 +9,26 @@ import type { BrainEngine } from './core/engine.ts';
 import { operations, OperationError } from './core/operations.ts';
 import type { Operation, OperationContext } from './core/operations.ts';
 import { buildToolDefs } from './mcp/tool-defs.ts';
-import { BRAIN_EXTRA_TOOL_DEFS, isBrainExtraTool, callBrainExtraTool } from './mcp/brain-tools.ts';
+import {
+  BRAIN_EXTRA_TOOL_DEFS,
+  isBrainExtraTool,
+  callBrainExtraTool,
+  invalidateRecallCache,
+  getRecallCacheStats,
+  getWmBootSnapshot,
+  getWmBootCacheStats,
+  startWmBootBackgroundRefresh,
+} from './mcp/brain-tools.ts';
+
+const WRITE_OPS = new Set([
+  'put_page',
+  'delete_page',
+  'add_link',
+  'remove_link',
+  'update_page',
+  'ingest',
+  'sync',
+]);
 import { OAuthProvider, loadOrCreateOwnerToken } from './http/oauth.ts';
 import { VERSION } from './version.ts';
 
@@ -132,6 +151,9 @@ function createConnectorMcpServer(engine: BrainEngine): Server {
 
     try {
       const result = await op.handler(ctx, safeParams);
+      if (WRITE_OPS.has(op.name)) {
+        invalidateRecallCache();
+      }
       return { content: [{ type: 'text', text: truncateResultText(JSON.stringify(result), MAX_OP_RESULT_CHARS) }] };
     } catch (e: unknown) {
       if (e instanceof OperationError) {
@@ -186,6 +208,34 @@ async function main() {
           tools: totalTools,
           oauth: true,
           public_url: PUBLIC_URL,
+          cache: {
+            recall: getRecallCacheStats(),
+            wm_boot: getWmBootCacheStats(),
+          },
+        });
+      }
+
+      // Loopback-only instant snapshot for `wm boot --fast` / `wm boot`
+      if (p === '/local-wm-boot' && req.method === 'GET') {
+        const fwd = req.headers.get('x-forwarded-for') || req.headers.get('cf-connecting-ip');
+        if (fwd) {
+          return Response.json(
+            { ok: false, error: { code: 'forbidden', message: 'local-wm-boot is loopback-only' } },
+            { status: 403 },
+          );
+        }
+        const modeParam = url.searchParams.get('mode') === 'full' ? 'full' : 'fast';
+        const tailParam = Math.max(0, parseInt(url.searchParams.get('tail') || '3', 10) || 3);
+        const snap = getWmBootSnapshot(modeParam, tailParam);
+        if (!snap.ok) {
+          return new Response(snap.stderr || 'wm boot failed', { status: 500 });
+        }
+        return new Response(snap.output + '\n', {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'X-WM-Boot-Cache': snap.cache,
+          },
         });
       }
 
@@ -267,6 +317,9 @@ async function main() {
         };
         try {
           const result = await op.handler(localCtx, safeParams);
+          if (WRITE_OPS.has(op.name)) {
+            invalidateRecallCache();
+          }
           // No truncation here: a local CLI caller is trusted and formatResult()
           // needs the whole object (get_page would render a cut-off page).
           return Response.json({ ok: true, result });
@@ -323,6 +376,7 @@ async function main() {
     },
   });
 
+  const wmBootTimer = startWmBootBackgroundRefresh();
   console.error(`[gbrain-mcp-connector] listening on http://${HOST}:${PORT} (public: ${PUBLIC_URL}, tools: ${totalTools})`);
 
   // Graceful shutdown: launchctl bootout sends SIGTERM. Without this handler the

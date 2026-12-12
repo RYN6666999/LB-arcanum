@@ -8,20 +8,174 @@ import type { BrainEngine } from '../core/engine.ts';
 
 const WM_SCRIPT = process.env.WORK_MEMORY_SCRIPT
   || path.join(os.homedir(), 'Projects', 'work-memory', 'scripts', 'wm');
+const WM_REPO = path.resolve(path.dirname(WM_SCRIPT), '..');
+const SUITE_REPO = path.join(os.homedir(), 'Projects', 'gemini-hands-suite');
 
-function runWm(args: string[]): { ok: boolean; stdout: string; stderr: string } {
+// --- B1: In-memory LRU cache for gbrain_recall (disable with GBRAIN_CACHE=0) ---
+const RECALL_CACHE_MAX = Math.max(16, parseInt(process.env.GBRAIN_CACHE_MAX || '128', 10));
+const RECALL_CACHE_TTL_MS = Math.max(5_000, parseInt(process.env.GBRAIN_CACHE_TTL_MS || '300000', 10));
+
+interface RecallCacheEntry {
+  text: string;
+  ts: number;
+}
+
+const recallCache = new Map<string, RecallCacheEntry>();
+let recallCacheHits = 0;
+let recallCacheMisses = 0;
+let recallCacheInvalidations = 0;
+
+export function isRecallCacheEnabled(): boolean {
+  return process.env.GBRAIN_CACHE !== '0';
+}
+
+export function invalidateRecallCache(): void {
+  recallCache.clear();
+  recallCacheInvalidations += 1;
+}
+
+export function getRecallCacheStats(): {
+  enabled: boolean;
+  size: number;
+  max: number;
+  hits: number;
+  misses: number;
+  invalidations: number;
+} {
+  return {
+    enabled: isRecallCacheEnabled(),
+    size: recallCache.size,
+    max: RECALL_CACHE_MAX,
+    hits: recallCacheHits,
+    misses: recallCacheMisses,
+    invalidations: recallCacheInvalidations,
+  };
+}
+
+// --- B2: File-fingerprinted snapshot cache for wm boot (instant write invalidation) ---
+const WM_BOOT_TTL_MS = Math.max(2_000, parseInt(process.env.WM_BOOT_TTL_MS || '10000', 10));
+
+interface WmBootCacheEntry {
+  fingerprint: string;
+  output: string;
+  ts: number;
+}
+
+const wmBootCache = new Map<string, WmBootCacheEntry>();
+let wmBootHits = 0;
+let wmBootMisses = 0;
+
+function statSig(p: string): string {
+  try {
+    const st = fs.statSync(p);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+function computeWmFingerprint(): string {
+  const parts: string[] = [
+    statSig(path.join(WM_REPO, 'memory', 'STATE.json')),
+    statSig(path.join(WM_REPO, 'memory', 'ACTIVE.md')),
+    statSig(path.join(WM_REPO, '.git', 'HEAD')),
+    statSig(path.join(WM_REPO, '.git', 'index')),
+    statSig(path.join(WM_REPO, 'specs')),
+    statSig(path.join(WM_REPO, 'timeline')),
+    statSig(path.join(SUITE_REPO, '.git', 'HEAD')),
+    statSig(path.join(SUITE_REPO, '.git', 'index')),
+  ];
+  try {
+    const tlDir = path.join(WM_REPO, 'timeline');
+    const files = fs.readdirSync(tlDir).filter(f => f.endsWith('.jsonl')).sort();
+    if (files.length > 0) {
+      parts.push(statSig(path.join(tlDir, files[files.length - 1])));
+    }
+  } catch {
+    // ignore
+  }
+  return parts.join('|');
+}
+
+export function invalidateWmBootCache(): void {
+  wmBootCache.clear();
+}
+
+export function getWmBootCacheStats(): { enabled: boolean; entries: number; hits: number; misses: number } {
+  return {
+    enabled: process.env.WM_BOOT_CACHE !== '0',
+    entries: wmBootCache.size,
+    hits: wmBootHits,
+    misses: wmBootMisses,
+  };
+}
+
+function runWm(args: string[], extraEnv?: Record<string, string>): { ok: boolean; stdout: string; stderr: string } {
   if (!fs.existsSync(WM_SCRIPT)) {
     return { ok: false, stdout: '', stderr: `work-memory script not found at ${WM_SCRIPT}` };
   }
   const res = spawnSync('python3', [WM_SCRIPT, ...args], {
     encoding: 'utf8',
     timeout: 15_000,
+    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
   });
   return {
     ok: res.status === 0,
-    stdout: (res.stdout || '').trim(),
+    stdout: (res.stdout || '').trimEnd(),
     stderr: (res.stderr || '').trim(),
   };
+}
+
+export function getWmBootSnapshot(
+  mode: 'fast' | 'full',
+  tail = 3,
+): { ok: boolean; output: string; stderr: string; cache: 'HIT' | 'MISS' | 'BYPASS' } {
+  const cacheEnabled = process.env.WM_BOOT_CACHE !== '0';
+  const key = mode === 'fast' ? 'fast' : `full:${tail}`;
+  const fp = computeWmFingerprint();
+  const now = Date.now();
+
+  if (cacheEnabled) {
+    const hit = wmBootCache.get(key);
+    if (hit && hit.fingerprint === fp && (now - hit.ts) < WM_BOOT_TTL_MS) {
+      wmBootHits += 1;
+      return { ok: true, output: hit.output, stderr: '', cache: 'HIT' };
+    }
+  }
+
+  const args = mode === 'fast' ? ['boot', '--fast'] : ['boot', '--tail', String(tail)];
+  // Force direct computation inside subprocess to prevent recursion back into :4242
+  const r = runWm(args, { WM_BOOT_CACHE: '0' });
+  if (!r.ok) {
+    return { ok: false, output: r.stdout, stderr: r.stderr || 'wm boot failed', cache: 'MISS' };
+  }
+  if (cacheEnabled) {
+    wmBootMisses += 1;
+    wmBootCache.set(key, { fingerprint: computeWmFingerprint(), output: r.stdout, ts: Date.now() });
+    return { ok: true, output: r.stdout, stderr: '', cache: 'MISS' };
+  }
+  return { ok: true, output: r.stdout, stderr: '', cache: 'BYPASS' };
+}
+
+export function startWmBootBackgroundRefresh(): ReturnType<typeof setInterval> | null {
+  if (process.env.WM_BOOT_CACHE === '0') return null;
+  // Warm fast snapshot once shortly after startup, then refresh every 8s
+  const warm = () => {
+    try {
+      const fp = computeWmFingerprint();
+      const r = runWm(['boot', '--fast'], { WM_BOOT_CACHE: '0' });
+      if (r.ok) {
+        wmBootCache.set('fast', { fingerprint: fp, output: r.stdout, ts: Date.now() });
+      }
+    } catch {
+      // non-fatal
+    }
+  };
+  const initTimer = setTimeout(warm, 500);
+  initTimer.unref?.();
+  const interval = setInterval(warm, 8_000);
+  interval.unref?.();
+  return interval;
 }
 
 export const BRAIN_EXTRA_TOOL_DEFS: McpToolDef[] = [
@@ -112,11 +266,27 @@ export async function callBrainExtraTool(
       const maxChars = typeof params.max_chars === 'number'
         ? Math.max(400, Math.min(20000, Math.floor(params.max_chars)))
         : 2500;
+      const fmt = params.format === 'json' ? 'json' : 'text';
+
+      const cacheEnabled = isRecallCacheEnabled();
+      const cacheKey = JSON.stringify([query, limit, deep, full, readOnly, maxChars, fmt]);
+      if (cacheEnabled) {
+        const hit = recallCache.get(cacheKey);
+        if (hit && (Date.now() - hit.ts) < RECALL_CACHE_TTL_MS) {
+          // Promote to MRU position
+          recallCache.delete(cacheKey);
+          recallCache.set(cacheKey, hit);
+          recallCacheHits += 1;
+          return { content: [{ type: 'text', text: hit.text }] };
+        }
+        if (hit) recallCache.delete(cacheKey);
+      }
+
       const res = await recallQuery(query, { limit, full, readOnly, engine });
-      let text = params.format === 'json'
+      let text = fmt === 'json'
         ? JSON.stringify(res)
         : formatRecallText(res, { deep });
-      if (res.seeds.length === 0 && params.format !== 'json') {
+      if (res.seeds.length === 0 && fmt !== 'json') {
         const gbrainBin = process.env.GBRAIN_BIN || path.join(os.homedir(), '.bun', 'bin', 'gbrain');
         if (fs.existsSync(gbrainBin)) {
           const fb = spawnSync(gbrainBin, ['query', query, '--no-expand'], { encoding: 'utf8', timeout: 20_000 });
@@ -129,16 +299,24 @@ export async function callBrainExtraTool(
         const omitted = text.length - maxChars;
         text = `${text.slice(0, maxChars)}\n...[truncated ${omitted} chars; use get_page(slug) or deep=true]`;
       }
+      if (cacheEnabled) {
+        recallCacheMisses += 1;
+        if (recallCache.size >= RECALL_CACHE_MAX) {
+          const oldestKey = recallCache.keys().next().value;
+          if (oldestKey !== undefined) recallCache.delete(oldestKey);
+        }
+        recallCache.set(cacheKey, { text, ts: Date.now() });
+      }
       return { content: [{ type: 'text', text }] };
     }
 
     if (name === 'wm_boot') {
-      const tail = typeof params.tail === 'number' ? String(Math.max(0, Math.floor(params.tail))) : '3';
-      const r = runWm(['boot', '--tail', tail]);
-      if (!r.ok) {
-        return { content: [{ type: 'text', text: r.stderr || r.stdout || 'wm boot failed' }], isError: true };
+      const tail = typeof params.tail === 'number' ? Math.max(0, Math.floor(params.tail)) : 3;
+      const snap = getWmBootSnapshot('full', tail);
+      if (!snap.ok) {
+        return { content: [{ type: 'text', text: snap.stderr || snap.output || 'wm boot failed' }], isError: true };
       }
-      return { content: [{ type: 'text', text: r.stdout }] };
+      return { content: [{ type: 'text', text: snap.output }] };
     }
 
     if (name === 'wm_log') {
@@ -160,6 +338,7 @@ export async function callBrainExtraTool(
       if (!r.ok) {
         return { content: [{ type: 'text', text: r.stderr || r.stdout || 'wm log failed' }], isError: true };
       }
+      invalidateWmBootCache();
       return { content: [{ type: 'text', text: r.stdout }] };
     }
 
