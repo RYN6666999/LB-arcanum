@@ -211,6 +211,90 @@ async function executeAutoFix(rec: FeatureRecommendation, engine: BrainEngine): 
   }
 }
 
+export interface FeaturesOpResult extends FeatureScanResult {
+  auto_fix_results?: Record<string, { success: boolean; output: string }>;
+}
+
+/** Shared operation body: works both locally and via daemon /local-op. */
+export async function runFeaturesOp(
+  engine: BrainEngine,
+  opts?: { autoFix?: boolean },
+): Promise<FeaturesOpResult> {
+  const autoFix = Boolean(opts?.autoFix);
+  const scan = await scanFeatures(engine);
+  const offers = loadOffers();
+  const pitchable = scan.recommendations.filter(r => shouldPitch(r, offers, scan.version));
+
+  if (pitchable.length === 0) {
+    return { ...scan, recommendations: [] };
+  }
+
+  const fixResults: Record<string, { success: boolean; output: string }> = {};
+  if (autoFix) {
+    for (const rec of pitchable.filter(r => r.auto_fixable)) {
+      fixResults[rec.id] = await executeAutoFix(rec, engine);
+      offers.accepted[rec.id] = { at: new Date().toISOString().slice(0, 10), version: scan.version };
+    }
+  }
+
+  offers.lastVersion = scan.version;
+  offers.lastScan = scan.scan_ts;
+  saveOffers(offers);
+
+  return {
+    ...scan,
+    recommendations: pitchable,
+    ...(autoFix ? { auto_fix_results: fixResults } : {}),
+  };
+}
+
+/** Format FeaturesOpResult for human-readable CLI stdout. */
+export function formatFeaturesText(
+  result: FeaturesOpResult,
+  opts?: { isTTY?: boolean },
+): string {
+  const pitchable = result.recommendations || [];
+  if (pitchable.length === 0) {
+    return `\nBrain score: ${result.brain_score}/100. All features adopted. Nothing to recommend.\n`;
+  }
+
+  const lines: string[] = [`\nBrain score: ${result.brain_score}/100\n`];
+  const p1 = pitchable.filter(r => r.priority === 1);
+  const p2 = pitchable.filter(r => r.priority === 2);
+
+  if (p1.length > 0) {
+    lines.push('DATA QUALITY (fix these first):');
+    for (const rec of p1) {
+      lines.push(`  ${rec.title}: ${rec.pitch}`);
+      lines.push(`    Fix: ${rec.command}`);
+    }
+    lines.push('');
+  }
+
+  if (p2.length > 0) {
+    lines.push('UNUSED FEATURES:');
+    for (const rec of p2) {
+      lines.push(`  ${rec.title}: ${rec.pitch}`);
+      lines.push(`    Try: ${rec.command}`);
+    }
+    lines.push('');
+  }
+
+  if (result.auto_fix_results) {
+    lines.push('Running auto-fix...');
+    for (const rec of pitchable.filter(r => r.auto_fixable)) {
+      const fix = result.auto_fix_results[rec.id];
+      if (fix) {
+        lines.push(`  ${fix.success ? 'OK' : 'FAIL'}: ${rec.title} — ${fix.output}`);
+      }
+    }
+  } else if (opts?.isTTY) {
+    lines.push(`Run 'gbrain features --auto-fix' to fix all auto-fixable issues.`);
+  }
+
+  return lines.join('\n') + '\n';
+}
+
 // --- Main command ---
 
 export async function runFeatures(engine: BrainEngine, args: string[]) {
@@ -221,73 +305,14 @@ export async function runFeatures(engine: BrainEngine, args: string[]) {
 
   const jsonMode = args.includes('--json');
   const autoFix = args.includes('--auto-fix');
-
-  const scan = await scanFeatures(engine);
-  const offers = loadOffers();
-  const pitchable = scan.recommendations.filter(r => shouldPitch(r, offers, scan.version));
-
-  if (pitchable.length === 0) {
-    if (jsonMode) {
-      console.log(JSON.stringify({ ...scan, recommendations: [] }, null, 2));
-    } else {
-      console.log(`\nBrain score: ${scan.brain_score}/100. All features adopted. Nothing to recommend.`);
-    }
-    return;
-  }
+  const result = await runFeaturesOp(engine, { autoFix });
 
   if (jsonMode) {
-    const fixResults: Record<string, { success: boolean; output: string }> = {};
-    if (autoFix) {
-      for (const rec of pitchable.filter(r => r.auto_fixable)) {
-        fixResults[rec.id] = await executeAutoFix(rec, engine);
-        offers.accepted[rec.id] = { at: new Date().toISOString().slice(0, 10), version: scan.version };
-      }
-    }
-    console.log(JSON.stringify({ ...scan, recommendations: pitchable, auto_fix_results: autoFix ? fixResults : undefined }, null, 2));
-    offers.lastVersion = scan.version;
-    offers.lastScan = scan.scan_ts;
-    saveOffers(offers);
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
 
-  // Human-readable output
-  console.log(`\nBrain score: ${scan.brain_score}/100\n`);
-
-  const p1 = pitchable.filter(r => r.priority === 1);
-  const p2 = pitchable.filter(r => r.priority === 2);
-
-  if (p1.length > 0) {
-    console.log('DATA QUALITY (fix these first):');
-    for (const rec of p1) {
-      console.log(`  ${rec.title}: ${rec.pitch}`);
-      console.log(`    Fix: ${rec.command}`);
-    }
-    console.log('');
-  }
-
-  if (p2.length > 0) {
-    console.log('UNUSED FEATURES:');
-    for (const rec of p2) {
-      console.log(`  ${rec.title}: ${rec.pitch}`);
-      console.log(`    Try: ${rec.command}`);
-    }
-    console.log('');
-  }
-
-  if (autoFix) {
-    console.log('Running auto-fix...');
-    for (const rec of pitchable.filter(r => r.auto_fixable)) {
-      const result = await executeAutoFix(rec, engine);
-      console.log(`  ${result.success ? 'OK' : 'FAIL'}: ${rec.title} — ${result.output}`);
-      offers.accepted[rec.id] = { at: new Date().toISOString().slice(0, 10), version: scan.version };
-    }
-  } else if (process.stdin.isTTY) {
-    console.log(`Run 'gbrain features --auto-fix' to fix all auto-fixable issues.`);
-  }
-
-  offers.lastVersion = scan.version;
-  offers.lastScan = scan.scan_ts;
-  saveOffers(offers);
+  process.stdout.write(formatFeaturesText(result, { isTTY: Boolean(process.stdin.isTTY) }));
 }
 
 /** Lightweight features teaser for doctor output */

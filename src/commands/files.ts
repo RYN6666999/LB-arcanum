@@ -42,21 +42,47 @@ function fileHash(filePath: string): string {
   return createHash('sha256').update(content).digest('hex');
 }
 
+/** Subcommands of `gbrain files` that only touch local filesystem/storage and never need DB access. */
+export const NO_DB_FILES_SUBCOMMANDS = new Set([
+  'signed-url',
+  'mirror',
+  'unmirror',
+  'redirect',
+  'restore',
+  'clean',
+  'status',
+]);
+
+export function formatFileListText(
+  rows: Array<{ page_slug?: string | null; filename: string; size_bytes?: number | null; mime_type?: string | null }>,
+  slug?: string,
+): string {
+  if (rows.length === 0) {
+    return (slug ? `No files for page: ${slug}` : 'No files stored.') + '\n';
+  }
+  const lines = [`${rows.length} file(s):`];
+  for (const row of rows) {
+    const size = row.size_bytes ? `${Math.round(row.size_bytes / 1024)}KB` : '?';
+    lines.push(`  ${row.page_slug || '(unlinked)'} / ${row.filename}  [${size}, ${row.mime_type || '?'}]`);
+  }
+  return lines.join('\n') + '\n';
+}
+
 export async function runFiles(engine: BrainEngine, args: string[]) {
   const subcommand = args[0];
 
   switch (subcommand) {
     case 'list':
-      await listFiles(args[1]);
+      await listFiles(engine, args[1]);
       break;
     case 'upload':
-      await uploadFile(args.slice(1));
+      await uploadFile(engine, args.slice(1));
       break;
     case 'sync':
       await syncFiles(args[1]);
       break;
     case 'verify':
-      await verifyFiles();
+      await verifyFiles(engine);
       break;
     case 'mirror':
       await mirrorFiles(args.slice(1));
@@ -96,32 +122,38 @@ export async function runFiles(engine: BrainEngine, args: string[]) {
       console.error(`  restore <dir>             Download from storage, recreate local files`);
       console.error(`  clean <dir> [--yes]       Delete redirect pointers (irreversible)`);
       console.error(`  status                    Show migration status of directories`);
-      process.exit(1);
+      if (subcommand !== '--help' && subcommand !== '-h') {
+        process.exit(1);
+      }
   }
 }
 
-async function listFiles(slug?: string) {
-  const sql = db.getConnection();
-  let rows;
-  if (slug) {
-    rows = await sql`SELECT * FROM files WHERE page_slug = ${slug} ORDER BY filename LIMIT 100`;
-  } else {
-    rows = await sql`SELECT * FROM files ORDER BY page_slug, filename LIMIT 100`;
-  }
-
-  if (rows.length === 0) {
-    console.log(slug ? `No files for page: ${slug}` : 'No files stored.');
-    return;
-  }
-
-  console.log(`${rows.length} file(s):`);
-  for (const row of rows) {
-    const size = row.size_bytes ? `${Math.round(row.size_bytes / 1024)}KB` : '?';
-    console.log(`  ${row.page_slug || '(unlinked)'} / ${row.filename}  [${size}, ${row.mime_type || '?'}]`);
-  }
+function isMissingFilesTableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  if ((err as { code?: string }).code === '42P01') return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('relation "files" does not exist');
 }
 
-async function uploadFile(args: string[]) {
+async function listFiles(engine: BrainEngine, slug?: string) {
+  let rows: FileRecord[];
+  try {
+    rows = slug
+      ? await engine.executeRaw<FileRecord>(
+          'SELECT * FROM files WHERE page_slug = $1 ORDER BY filename LIMIT 100',
+          [slug],
+        )
+      : await engine.executeRaw<FileRecord>(
+          'SELECT * FROM files ORDER BY page_slug, filename LIMIT 100',
+        );
+  } catch (err) {
+    if (isMissingFilesTableError(err)) rows = [];
+    else throw err;
+  }
+  process.stdout.write(formatFileListText(rows, slug));
+}
+
+async function uploadFile(engine: BrainEngine, args: string[]) {
   const filePath = args.find(a => !a.startsWith('--'));
   const pageSlug = args.find((a, i) => args[i - 1] === '--page') || null;
 
@@ -136,10 +168,11 @@ async function uploadFile(args: string[]) {
   const storagePath = pageSlug ? `${pageSlug}/${filename}` : `unsorted/${hash.slice(0, 8)}-${filename}`;
   const mimeType = getMimeType(filePath);
 
-  const sql = db.getConnection();
-
   // Check for existing file by hash
-  const existing = await sql`SELECT id FROM files WHERE content_hash = ${hash} AND storage_path = ${storagePath}`;
+  const existing = await engine.executeRaw<{ id: number }>(
+    'SELECT id FROM files WHERE content_hash = $1 AND storage_path = $2',
+    [hash, storagePath],
+  );
   if (existing.length > 0) {
     console.log(`File already uploaded (hash match): ${storagePath}`);
     return;
@@ -157,14 +190,15 @@ async function uploadFile(args: string[]) {
     await storage.upload(storagePath, content, mimeType || undefined);
   }
 
-  await sql`
-    INSERT INTO files (page_slug, filename, storage_path, mime_type, size_bytes, content_hash, metadata)
-    VALUES (${pageSlug}, ${filename}, ${storagePath}, ${mimeType}, ${stat.size}, ${hash}, ${'{}'}::jsonb)
-    ON CONFLICT (storage_path) DO UPDATE SET
-      content_hash = EXCLUDED.content_hash,
-      size_bytes = EXCLUDED.size_bytes,
-      mime_type = EXCLUDED.mime_type
-  `;
+  await engine.executeRaw(
+    `INSERT INTO files (page_slug, filename, storage_path, mime_type, size_bytes, content_hash, metadata)
+     VALUES ($1, $2, $3, $4, $5, $6, '{}'::jsonb)
+     ON CONFLICT (storage_path) DO UPDATE SET
+       content_hash = EXCLUDED.content_hash,
+       size_bytes = EXCLUDED.size_bytes,
+       mime_type = EXCLUDED.mime_type`,
+    [pageSlug, filename, storagePath, mimeType, stat.size, hash],
+  );
 
   console.log(`Uploaded: ${storagePath} (${humanSize(stat.size)})`);
 }
@@ -351,9 +385,16 @@ async function syncFiles(dir?: string) {
   console.log(`Files sync complete: ${uploaded} uploaded, ${skipped} skipped (unchanged)`);
 }
 
-async function verifyFiles() {
-  const sql = db.getConnection();
-  const rows = await sql`SELECT * FROM files ORDER BY storage_path LIMIT 1000`;
+async function verifyFiles(engine: BrainEngine) {
+  let rows: FileRecord[];
+  try {
+    rows = await engine.executeRaw<FileRecord>(
+      'SELECT * FROM files ORDER BY storage_path LIMIT 1000',
+    );
+  } catch (err) {
+    if (isMissingFilesTableError(err)) rows = [];
+    else throw err;
+  }
 
   if (rows.length === 0) {
     console.log('No files to verify.');

@@ -80,13 +80,110 @@ describe('brain_score calculation', () => {
 
 // CLI routing
 describe('CLI routing', () => {
-  it('features is in CLI_ONLY set', async () => {
+  it('features is routed via scan_features operation (not CLI_ONLY)', async () => {
     const cliSource = await Bun.file('src/cli.ts').text();
-    expect(cliSource).toContain("'features'");
+    const cliOnlyLine = cliSource.split('\n').find(l => l.includes('const CLI_ONLY'))!;
+    expect(cliOnlyLine).not.toContain("'features'");
+    const { operationsByName } = await import('../src/core/operations.ts');
+    expect(operationsByName['scan_features']).toBeDefined();
+    expect(operationsByName['scan_features'].cliHints?.name).toBe('features');
+  });
+
+  it('formatFeaturesText formats empty and populated recommendations', async () => {
+    const { formatFeaturesText } = await import('../src/commands/features.ts');
+    const empty = formatFeaturesText({
+      version: '0.16.0',
+      scan_ts: '2026-12-12T00:00:00Z',
+      brain_score: 100,
+      recommendations: [],
+    });
+    expect(empty).toContain('Brain score: 100/100. All features adopted.');
+
+    const populated = formatFeaturesText(
+      {
+        version: '0.16.0',
+        scan_ts: '2026-12-12T00:00:00Z',
+        brain_score: 72,
+        recommendations: [
+          {
+            id: 'dead-links',
+            priority: 1,
+            title: 'Fix Dead Links',
+            pitch: '2 links pointing to non-existent pages.',
+            command: 'gbrain check-backlinks fix',
+            auto_fixable: false,
+          },
+        ],
+      },
+      { isTTY: false },
+    );
+    expect(populated).toContain('Brain score: 72/100');
+    expect(populated).toContain('DATA QUALITY (fix these first):');
+    expect(populated).toContain('Fix Dead Links');
   });
 
   it('help text mentions features', async () => {
     const cliSource = await Bun.file('src/cli.ts').text();
     expect(cliSource).toContain('features [--json] [--auto-fix]');
+  });
+});
+
+describe('PGLite operation execution (scan_features & file_list)', () => {
+  it('runs scan_features, file_list, and file_upload cleanly on PGLiteEngine without Postgres connection', async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import('fs');
+    const { tmpdir } = await import('os');
+    const { join } = await import('path');
+    const { PGLiteEngine } = await import('../src/core/pglite-engine.ts');
+    const { operationsByName } = await import('../src/core/operations.ts');
+    const engine = new PGLiteEngine();
+    await engine.connect({});
+    await engine.initSchema();
+    const tmpDir = mkdtempSync(join(tmpdir(), 'gbrain-files-op-'));
+    try {
+      const ctx = {
+        engine,
+        config: { engine: 'pglite' as const },
+        logger: { info: () => {}, warn: () => {}, error: () => {} },
+        dryRun: false,
+        remote: false,
+      };
+
+      const scan = await operationsByName['scan_features'].handler(ctx, {}) as any;
+      expect(typeof scan.brain_score).toBe('number');
+      expect(Array.isArray(scan.recommendations)).toBe(true);
+      expect(typeof scan.version).toBe('string');
+
+      // Before `files` table exists on PGLite, file_list must degrade gracefully to []
+      const emptyFiles = await operationsByName['file_list'].handler(ctx, {}) as any[];
+      expect(Array.isArray(emptyFiles)).toBe(true);
+      expect(emptyFiles.length).toBe(0);
+
+      await engine.putPage('people/alice', {
+        type: 'person',
+        title: 'Alice',
+        compiled_truth: 'Alice profile',
+      });
+
+      const samplePath = join(tmpDir, 'notes.pdf');
+      writeFileSync(samplePath, 'pdf-placeholder');
+      const uploaded = await operationsByName['file_upload'].handler(ctx, {
+        path: samplePath,
+        page_slug: 'people/alice',
+      }) as any;
+      expect(uploaded.status).toBe('uploaded');
+      expect(uploaded.storage_path).toBe('people/alice/notes.pdf');
+
+      const allFiles = await operationsByName['file_list'].handler(ctx, {}) as any[];
+      expect(allFiles.length).toBe(1);
+      expect(allFiles[0].filename).toBe('notes.pdf');
+
+      const filtered = await operationsByName['file_list'].handler(ctx, { slug: 'people/alice' }) as any[];
+      expect(filtered.length).toBe(1);
+      const missing = await operationsByName['file_list'].handler(ctx, { slug: 'people/bob' }) as any[];
+      expect(missing.length).toBe(0);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+      await engine.disconnect();
+    }
   });
 });

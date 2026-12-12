@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 
-import { readFileSync } from 'fs';
+import { existsSync, readFileSync } from 'fs';
+import { resolve } from 'path';
 import { loadConfig, toEngineConfig } from './core/config.ts';
 import type { BrainEngine } from './core/engine.ts';
 import { operations, OperationError } from './core/operations.ts';
@@ -10,6 +11,10 @@ import { parseGlobalFlags, setCliOptions, getCliOptions } from './core/cli-optio
 import { probeDaemon, callRemoteOp } from './core/remote-client.ts';
 import { stripPresentationFlags } from './core/presentation-flags.ts';
 import { formatOrphansText } from './commands/orphans.ts';
+import { formatFeaturesText } from './commands/features.ts';
+import { parseGraphQueryArgs, printGraphQueryHelp, formatGraphQueryText } from './commands/graph-query.ts';
+import { NO_DB_FILES_SUBCOMMANDS, formatFileListText } from './commands/files.ts';
+import type { GraphPath } from './core/types.ts';
 import { VERSION } from './version.ts';
 
 // Build CLI name -> operation lookup
@@ -22,7 +27,7 @@ for (const op of operations) {
 }
 
 // CLI-only commands that bypass the operation layer
-const CLI_ONLY = new Set(['init', 'upgrade', 'post-upgrade', 'check-update', 'integrations', 'publish', 'check-backlinks', 'lint', 'report', 'import', 'export', 'files', 'embed', 'serve', 'http-serve', 'call', 'config', 'doctor', 'migrate', 'eval', 'sync', 'extract', 'features', 'autopilot', 'graph-query', 'jobs', 'agent', 'apply-migrations', 'skillpack-check', 'resolvers', 'integrity', 'repair-jsonb', 'dream', 'check-resolvable']);
+const CLI_ONLY = new Set(['init', 'upgrade', 'post-upgrade', 'check-update', 'integrations', 'publish', 'check-backlinks', 'lint', 'report', 'import', 'export', 'embed', 'serve', 'http-serve', 'call', 'config', 'doctor', 'migrate', 'eval', 'sync', 'extract', 'autopilot', 'jobs', 'agent', 'apply-migrations', 'skillpack-check', 'resolvers', 'integrity', 'repair-jsonb', 'dream', 'check-resolvable']);
 
 async function main() {
   // 2026-08-13 病灶修正：gbrain embedding 的 `new OpenAI()` 讀 env OPENAI_BASE_URL。
@@ -71,6 +76,17 @@ async function main() {
       printOpHelp(op);
       return;
     }
+  }
+
+  // Specialized daemon-backed CLI commands whose flags or subcommand mix
+  // don't fit the generic single-op parser 1:1.
+  if (command === 'graph-query') {
+    await handleGraphQuery(subArgs);
+    return;
+  }
+  if (command === 'files') {
+    await handleFiles(subArgs);
+    return;
   }
 
   // CLI-only commands
@@ -296,8 +312,127 @@ function formatResult(
       if (presentation.json) return JSON.stringify(result, null, 2) + '\n';
       return formatOrphansText(result as any) + '\n';
     }
+    case 'scan_features': {
+      if (presentation.json) return JSON.stringify(result, null, 2) + '\n';
+      return formatFeaturesText(result as any, { isTTY: Boolean(process.stdin.isTTY) });
+    }
     default:
       return JSON.stringify(result, null, 2) + '\n';
+  }
+}
+
+const DB_FILES_SUBCOMMANDS = new Set(['list', 'upload', 'sync', 'verify', 'upload-raw']);
+
+async function handleGraphQuery(subArgs: string[]) {
+  const parsed = parseGraphQueryArgs(subArgs);
+  if (parsed.showHelp || !parsed.slug) {
+    printGraphQueryHelp();
+    if (!parsed.showHelp) process.exit(1);
+    return;
+  }
+
+  if (await probeDaemon()) {
+    const params: Record<string, unknown> = {
+      slug: parsed.slug,
+      depth: parsed.depth,
+      direction: parsed.direction,
+    };
+    if (parsed.linkType) params.link_type = parsed.linkType;
+
+    const remote = await callRemoteOp('traverse_graph', params);
+    if (remote.ok) {
+      const rendered = formatGraphQueryText(
+        parsed.slug,
+        remote.result as GraphPath[],
+        parsed.direction,
+        parsed.linkType,
+      );
+      process.stdout.write(rendered + '\n');
+      return;
+    }
+    const code = remote.error?.code;
+    if (code !== 'transport' && code !== 'unauthorized' && code !== 'no_token') {
+      console.error(`Error [${code}]: ${remote.error?.message}`);
+      if (remote.error?.suggestion) console.error(`  Fix: ${remote.error.suggestion}`);
+      process.exit(1);
+    }
+  }
+
+  const engine = await connectEngine();
+  try {
+    const { runGraphQuery } = await import('./commands/graph-query.ts');
+    await runGraphQuery(engine, subArgs);
+  } finally {
+    await engine.disconnect();
+  }
+}
+
+async function handleFiles(subArgs: string[]) {
+  const sub = subArgs[0];
+  // Help, missing/unknown subcommand, and local/storage-only subcommands never touch the DB.
+  if (!sub || sub === '--help' || sub === '-h' || NO_DB_FILES_SUBCOMMANDS.has(sub) || !DB_FILES_SUBCOMMANDS.has(sub)) {
+    const { runFiles } = await import('./commands/files.ts');
+    await runFiles(null as unknown as BrainEngine, subArgs);
+    return;
+  }
+
+  if (sub === 'list' && await probeDaemon()) {
+    const slug = subArgs[1];
+    const remote = await callRemoteOp('file_list', slug ? { slug } : {});
+    if (remote.ok) {
+      process.stdout.write(formatFileListText(remote.result as any[], slug));
+      return;
+    }
+    const code = remote.error?.code;
+    if (code !== 'transport' && code !== 'unauthorized' && code !== 'no_token') {
+      console.error(`Error [${code}]: ${remote.error?.message}`);
+      if (remote.error?.suggestion) console.error(`  Fix: ${remote.error.suggestion}`);
+      process.exit(1);
+    }
+  }
+
+  if (sub === 'upload' && await probeDaemon()) {
+    const rest = subArgs.slice(1);
+    let filePath: string | undefined;
+    let pageSlug: string | undefined;
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === '--page' && i + 1 < rest.length) {
+        pageSlug = rest[++i];
+      } else if (!rest[i].startsWith('-') && !filePath) {
+        filePath = rest[i];
+      }
+    }
+    if (!filePath || !existsSync(filePath)) {
+      console.error('Usage: gbrain files upload <file> --page <slug>');
+      process.exit(1);
+    }
+    const params: Record<string, unknown> = { path: resolve(filePath) };
+    if (pageSlug) params.page_slug = pageSlug;
+    const remote = await callRemoteOp('file_upload', params);
+    if (remote.ok) {
+      const r = remote.result as { status: string; storage_path: string; size_bytes?: number };
+      if (r.status === 'already_exists') {
+        console.log(`File already uploaded (hash match): ${r.storage_path}`);
+      } else {
+        const { humanSize } = await import('./core/file-resolver.ts');
+        console.log(`Uploaded: ${r.storage_path}${r.size_bytes !== undefined ? ` (${humanSize(r.size_bytes)})` : ''}`);
+      }
+      return;
+    }
+    const code = remote.error?.code;
+    if (code !== 'transport' && code !== 'unauthorized' && code !== 'no_token') {
+      console.error(`Error [${code}]: ${remote.error?.message}`);
+      if (remote.error?.suggestion) console.error(`  Fix: ${remote.error.suggestion}`);
+      process.exit(1);
+    }
+  }
+
+  const engine = await connectEngine();
+  try {
+    const { runFiles } = await import('./commands/files.ts');
+    await runFiles(engine, subArgs);
+  } finally {
+    await engine.disconnect();
   }
 }
 

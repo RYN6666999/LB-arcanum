@@ -17,7 +17,7 @@
 import type { BrainEngine } from '../core/engine.ts';
 import type { GraphPath } from '../core/types.ts';
 
-interface Args {
+export interface GraphQueryArgs {
   slug?: string;
   linkType?: string;
   depth: number;
@@ -25,8 +25,8 @@ interface Args {
   showHelp: boolean;
 }
 
-function parseArgs(args: string[]): Args {
-  const out: Args = { depth: 5, direction: 'out', showHelp: false };
+export function parseGraphQueryArgs(args: string[]): GraphQueryArgs {
+  const out: GraphQueryArgs = { depth: 5, direction: 'out', showHelp: false };
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--type' && i + 1 < args.length) out.linkType = args[++i];
@@ -41,7 +41,7 @@ function parseArgs(args: string[]): Args {
   return out;
 }
 
-function printHelp() {
+export function printGraphQueryHelp() {
   console.log(`Usage: gbrain graph-query <slug> [options]
 
 Traverse the link graph from a page. Returns an indented tree of edges.
@@ -64,34 +64,17 @@ Examples:
 `);
 }
 
-export async function runGraphQuery(engine: BrainEngine, argv: string[]) {
-  const args = parseArgs(argv);
-  if (args.showHelp || !args.slug) {
-    printHelp();
-    if (!args.slug) process.exit(1);
-    return;
-  }
-
-  const paths = await engine.traversePaths(args.slug, {
-    depth: args.depth,
-    linkType: args.linkType,
-    direction: args.direction,
-  });
-
+export function formatGraphQueryText(
+  rootSlug: string,
+  paths: GraphPath[],
+  direction: 'in' | 'out' | 'both',
+  linkType?: string,
+): string {
   if (paths.length === 0) {
-    console.log(`No edges found from ${args.slug}${args.linkType ? ` (--type ${args.linkType})` : ''}.`);
-    return;
+    return `No edges found from ${rootSlug}${linkType ? ` (--type ${linkType})` : ''}.`;
   }
 
-  console.log(`[depth 0] ${args.slug}`);
-  printTree(args.slug, paths, args.direction);
-}
-
-/** Render the GraphPath[] as an indented tree rooted at the given slug. */
-function printTree(rootSlug: string, paths: GraphPath[], direction: 'in' | 'out' | 'both') {
-  // Build adjacency: for direction='out' the root is a from_slug; for 'in' the
-  // root is a to_slug; for 'both' the root could be either.
-  // Group by parent (from_slug for 'out', to_slug for 'in').
+  const lines: string[] = [`[depth 0] ${rootSlug}`];
   const byParent = new Map<string, GraphPath[]>();
   for (const p of paths) {
     const parent = direction === 'in' ? p.to_slug : p.from_slug;
@@ -109,10 +92,31 @@ function printTree(rootSlug: string, paths: GraphPath[], direction: 'in' | 'out'
       const next = direction === 'in' ? c.from_slug : c.to_slug;
       const arrow = direction === 'in' ? '<-' : '--';
       const tail = direction === 'in' ? '--' : '->';
-      console.log(`${'  '.repeat(indent + 1)}${arrow}${c.link_type}${tail} ${next} (depth ${c.depth})`);
+      lines.push(`${'  '.repeat(indent + 1)}${arrow}${c.link_type}${tail} ${next} (depth ${c.depth})`);
       walk(next, indent + 1, seen);
     }
   }
 
   walk(rootSlug, 0, new Set());
+  return lines.join('\n');
+}
+
+export async function runGraphQuery(engine: BrainEngine, argv: string[]) {
+  const args = parseGraphQueryArgs(argv);
+  if (args.showHelp || !args.slug) {
+    printGraphQueryHelp();
+    if (!args.showHelp) process.exit(1);
+    return;
+  }
+
+  const paths = await engine.traversePaths(args.slug, {
+    depth: args.depth,
+    linkType: args.linkType,
+    direction: args.direction,
+  });
+
+  const rendered = formatGraphQueryText(args.slug, paths, args.direction, args.linkType);
+  for (const line of rendered.split('\n')) {
+    console.log(line);
+  }
 }

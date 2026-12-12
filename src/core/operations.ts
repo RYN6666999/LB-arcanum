@@ -15,7 +15,6 @@ import { hybridSearch } from './search/hybrid.ts';
 import { expandQuery } from './search/expansion.ts';
 import { dedupResults } from './search/dedup.ts';
 import { extractPageLinks, isAutoLinkEnabled, isAutoTimelineEnabled, parseTimelineEntries, makeResolver, type UnresolvedFrontmatterRef } from './link-extraction.ts';
-import * as db from './db.ts';
 
 // --- Types ---
 
@@ -1034,19 +1033,53 @@ const get_ingest_log: Operation = {
 // by targeting a page with many attachments.
 const FILE_LIST_LIMIT = 100;
 
+function isMissingFilesTableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  if ((err as { code?: string }).code === '42P01') return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('relation "files" does not exist');
+}
+
+async function ensureFilesTable(engine: BrainEngine): Promise<void> {
+  await engine.executeRaw(
+    `CREATE TABLE IF NOT EXISTS files (
+       id           SERIAL PRIMARY KEY,
+       page_slug    TEXT   REFERENCES pages(slug) ON DELETE SET NULL ON UPDATE CASCADE,
+       filename     TEXT   NOT NULL,
+       storage_path TEXT   NOT NULL,
+       mime_type    TEXT,
+       size_bytes   BIGINT,
+       content_hash TEXT   NOT NULL,
+       metadata     JSONB  NOT NULL DEFAULT '{}',
+       created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+       UNIQUE(storage_path)
+     )`,
+  );
+}
+
 const file_list: Operation = {
   name: 'file_list',
   description: 'List stored files',
   params: {
     slug: { type: 'string', description: 'Filter by page slug' },
   },
-  handler: async (_ctx, p) => {
-    const sql = db.getConnection();
+  handler: async (ctx, p) => {
     const slug = p.slug as string | undefined;
-    if (slug) {
-      return sql`SELECT id, page_slug, filename, storage_path, mime_type, size_bytes, content_hash, created_at FROM files WHERE page_slug = ${slug} ORDER BY filename LIMIT ${FILE_LIST_LIMIT}`;
+    try {
+      if (slug) {
+        return await ctx.engine.executeRaw(
+          'SELECT id, page_slug, filename, storage_path, mime_type, size_bytes, content_hash, created_at FROM files WHERE page_slug = $1 ORDER BY filename LIMIT $2',
+          [slug, FILE_LIST_LIMIT],
+        );
+      }
+      return await ctx.engine.executeRaw(
+        'SELECT id, page_slug, filename, storage_path, mime_type, size_bytes, content_hash, created_at FROM files ORDER BY page_slug, filename LIMIT $1',
+        [FILE_LIST_LIMIT],
+      );
+    } catch (err) {
+      if (isMissingFilesTableError(err)) return [];
+      throw err;
     }
-    return sql`SELECT id, page_slug, filename, storage_path, mime_type, size_bytes, content_hash, created_at FROM files ORDER BY page_slug, filename LIMIT ${FILE_LIST_LIMIT}`;
   },
 };
 
@@ -1090,8 +1123,20 @@ const file_upload: Operation = {
     };
     const mimeType = MIME_TYPES[extname(filePath).toLowerCase()] || null;
 
-    const sql = db.getConnection();
-    const existing = await sql`SELECT id FROM files WHERE content_hash = ${hash} AND storage_path = ${storagePath}`;
+    let existing: { id: number }[];
+    try {
+      existing = await ctx.engine.executeRaw<{ id: number }>(
+        'SELECT id FROM files WHERE content_hash = $1 AND storage_path = $2',
+        [hash, storagePath],
+      );
+    } catch (err) {
+      if (isMissingFilesTableError(err)) {
+        await ensureFilesTable(ctx.engine);
+        existing = [];
+      } else {
+        throw err;
+      }
+    }
     if (existing.length > 0) {
       return { status: 'already_exists', storage_path: storagePath };
     }
@@ -1108,14 +1153,15 @@ const file_upload: Operation = {
     }
 
     try {
-      await sql`
-        INSERT INTO files (page_slug, filename, storage_path, mime_type, size_bytes, content_hash, metadata)
-        VALUES (${pageSlug}, ${filename}, ${storagePath}, ${mimeType}, ${stat.size}, ${hash}, ${'{}'}::jsonb)
-        ON CONFLICT (storage_path) DO UPDATE SET
-          content_hash = EXCLUDED.content_hash,
-          size_bytes = EXCLUDED.size_bytes,
-          mime_type = EXCLUDED.mime_type
-      `;
+      await ctx.engine.executeRaw(
+        `INSERT INTO files (page_slug, filename, storage_path, mime_type, size_bytes, content_hash, metadata)
+         VALUES ($1, $2, $3, $4, $5, $6, '{}'::jsonb)
+         ON CONFLICT (storage_path) DO UPDATE SET
+           content_hash = EXCLUDED.content_hash,
+           size_bytes = EXCLUDED.size_bytes,
+           mime_type = EXCLUDED.mime_type`,
+        [pageSlug, filename, storagePath, mimeType, stat.size, hash],
+      );
     } catch (dbErr) {
       // Rollback: clean up storage if DB write failed
       if (ctx.config.storage) {
@@ -1138,9 +1184,19 @@ const file_url: Operation = {
   params: {
     storage_path: { type: 'string', required: true },
   },
-  handler: async (_ctx, p) => {
-    const sql = db.getConnection();
-    const rows = await sql`SELECT storage_path, mime_type, size_bytes FROM files WHERE storage_path = ${p.storage_path as string}`;
+  handler: async (ctx, p) => {
+    let rows: { storage_path: string; mime_type: string | null; size_bytes: number }[];
+    try {
+      rows = await ctx.engine.executeRaw<{ storage_path: string; mime_type: string | null; size_bytes: number }>(
+        'SELECT storage_path, mime_type, size_bytes FROM files WHERE storage_path = $1',
+        [p.storage_path as string],
+      );
+    } catch (err) {
+      if (isMissingFilesTableError(err)) {
+        throw new OperationError('storage_error', `File not found: ${p.storage_path}`);
+      }
+      throw err;
+    }
     if (rows.length === 0) {
       throw new OperationError('storage_error', `File not found: ${p.storage_path}`);
     }
@@ -1379,6 +1435,32 @@ const find_orphans: Operation = {
   },
 };
 
+// --- Features ---
+
+const scan_features: Operation = {
+  name: 'scan_features',
+  description: 'Scan brain usage and recommend unused features or data-quality fixes.',
+  params: {
+    auto_fix: {
+      type: 'boolean',
+      description: 'Automatically fix all auto-fixable issues',
+    },
+  },
+  handler: async (ctx, p) => {
+    const { runFeaturesOp } = await import('../commands/features.ts');
+    return runFeaturesOp(ctx.engine, { autoFix: Boolean(p.auto_fix) });
+  },
+  cliHints: {
+    name: 'features',
+    hidden: false,
+    presentationFlags: ['json'],
+    extraHelp: [
+      '  --json'.padEnd(28) + ' Output as JSON (for agents)',
+      '  --help, -h'.padEnd(28) + ' Show this help',
+    ],
+  },
+};
+
 // --- Information Scent (SPEC-0005 M2-B) ---
 
 const scent_sniff: Operation = {
@@ -1457,8 +1539,8 @@ export const operations: Operation[] = [
   // Jobs (Minions)
   submit_job, get_job, list_jobs, cancel_job, retry_job, get_job_progress,
   pause_job, resume_job, replay_job, send_job_message,
-  // Orphans
-  find_orphans,
+  // Orphans & Features
+  find_orphans, scan_features,
   // Information Scent (SPEC-0005)
   scent_sniff,
 ];
