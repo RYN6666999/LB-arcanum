@@ -7,6 +7,9 @@ import { operations, OperationError } from './core/operations.ts';
 import type { Operation, OperationContext } from './core/operations.ts';
 import { serializeMarkdown } from './core/markdown.ts';
 import { parseGlobalFlags, setCliOptions, getCliOptions } from './core/cli-options.ts';
+import { probeDaemon, callRemoteOp } from './core/remote-client.ts';
+import { stripPresentationFlags } from './core/presentation-flags.ts';
+import { formatOrphansText } from './commands/orphans.ts';
 import { VERSION } from './version.ts';
 
 // Build CLI name -> operation lookup
@@ -19,7 +22,7 @@ for (const op of operations) {
 }
 
 // CLI-only commands that bypass the operation layer
-const CLI_ONLY = new Set(['init', 'upgrade', 'post-upgrade', 'check-update', 'integrations', 'publish', 'check-backlinks', 'lint', 'report', 'import', 'export', 'files', 'embed', 'serve', 'http-serve', 'call', 'config', 'doctor', 'migrate', 'eval', 'sync', 'extract', 'features', 'autopilot', 'graph-query', 'jobs', 'agent', 'apply-migrations', 'skillpack-check', 'resolvers', 'integrity', 'repair-jsonb', 'orphans', 'dream', 'check-resolvable']);
+const CLI_ONLY = new Set(['init', 'upgrade', 'post-upgrade', 'check-update', 'integrations', 'publish', 'check-backlinks', 'lint', 'report', 'import', 'export', 'files', 'embed', 'serve', 'http-serve', 'call', 'config', 'doctor', 'migrate', 'eval', 'sync', 'extract', 'features', 'autopilot', 'graph-query', 'jobs', 'agent', 'apply-migrations', 'skillpack-check', 'resolvers', 'integrity', 'repair-jsonb', 'dream', 'check-resolvable']);
 
 async function main() {
   // 2026-08-13 病灶修正：gbrain embedding 的 `new OpenAI()` 讀 env OPENAI_BASE_URL。
@@ -84,24 +87,46 @@ async function main() {
     process.exit(1);
   }
 
+  // Fast path: if the local gbrain daemon is up, forward the operation to it.
+  // It already holds PGLite warm (~20ms/op) whereas a fresh engine costs ~1.0s.
+  // ctx.remote stays FALSE there, so CLI semantics are unchanged.
+  const presentation = stripPresentationFlags(op.cliHints?.presentationFlags, subArgs);
+  const params = parseOpArgs(op, presentation.rest);
+
+  // Validate required params before calling handler
+  for (const [key, def] of Object.entries(op.params)) {
+    if (def.required && params[key] === undefined) {
+      const cliName = op.cliHints?.name || op.name;
+      const positional = op.cliHints?.positional || [];
+      const usage = positional.map(p => `<${p}>`).join(' ');
+      console.error(`Usage: gbrain ${cliName} ${usage}`);
+      process.exit(1);
+    }
+  }
+
+  if (await probeDaemon()) {
+    const remote = await callRemoteOp(op.name, params);
+    if (remote.ok) {
+      const output = formatResult(op.name, remote.result, presentation.values);
+      if (output) process.stdout.write(output);
+      return;
+    }
+    const code = remote.error?.code;
+    // Transport trouble = daemon is wedged or died mid-flight: fall back to a
+    // local engine so the user still gets an answer. A real handler error
+    // (OperationError) is authoritative — surface it, do not retry locally.
+    if (code !== 'transport' && code !== 'unauthorized' && code !== 'no_token') {
+      console.error(`Error [${code}]: ${remote.error?.message}`);
+      if (remote.error?.suggestion) console.error(`  Fix: ${remote.error.suggestion}`);
+      process.exit(1);
+    }
+  }
+
   const engine = await connectEngine();
   try {
-    const params = parseOpArgs(op, subArgs);
-
-    // Validate required params before calling handler
-    for (const [key, def] of Object.entries(op.params)) {
-      if (def.required && params[key] === undefined) {
-        const cliName = op.cliHints?.name || op.name;
-        const positional = op.cliHints?.positional || [];
-        const usage = positional.map(p => `<${p}>`).join(' ');
-        console.error(`Usage: gbrain ${cliName} ${usage}`);
-        process.exit(1);
-      }
-    }
-
     const ctx = makeContext(engine, params);
     const result = await op.handler(ctx, params);
-    const output = formatResult(op.name, result);
+    const output = formatResult(op.name, result, presentation.values);
     if (output) process.stdout.write(output);
   } catch (e: unknown) {
     if (e instanceof OperationError) {
@@ -166,7 +191,11 @@ function makeContext(engine: BrainEngine, params: Record<string, unknown>): Oper
   };
 }
 
-function formatResult(opName: string, result: unknown): string {
+function formatResult(
+  opName: string,
+  result: unknown,
+  presentation: Record<string, boolean> = {},
+): string {
   switch (opName) {
     case 'get_page': {
       const r = result as any;
@@ -259,6 +288,13 @@ function formatResult(opName: string, result: unknown): string {
       return versions.map(v =>
         `#${v.id}  ${v.snapshot_at?.toString().slice(0, 19) || '?'}  ${v.compiled_truth?.slice(0, 60) || ''}...`,
       ).join('\n') + '\n';
+    }
+    case 'find_orphans': {
+      // Mirrors runOrphans() precedence: --count wins over --json, JSON wins
+      // over the grouped text report.
+      if (presentation.count) return String((result as any).total_orphans) + '\n';
+      if (presentation.json) return JSON.stringify(result, null, 2) + '\n';
+      return formatOrphansText(result as any) + '\n';
     }
     default:
       return JSON.stringify(result, null, 2) + '\n';
@@ -505,7 +541,8 @@ async function connectEngine(): Promise<BrainEngine> {
 function printOpHelp(op: Operation) {
   const positional = (op.cliHints?.positional || []).map(p => `<${p}>`).join(' ');
   const name = op.cliHints?.name || op.name;
-  console.log(`Usage: gbrain ${name} ${positional} [options]\n`);
+  const usage = ['gbrain', name, positional].filter(Boolean).join(' ');
+  console.log(`Usage: ${usage} [options]\n`);
   console.log(op.description + '\n');
   const entries = Object.entries(op.params);
   if (entries.length > 0) {
@@ -516,6 +553,11 @@ function printOpHelp(op: Operation) {
       const prefix = isPos ? `  <${key}>` : `  --${key.replace(/_/g, '-')}`;
       console.log(`${prefix.padEnd(28)} ${def.description || ''}${req}`);
     }
+  }
+  const extra = op.cliHints?.extraHelp;
+  if (extra && extra.length > 0) {
+    if (entries.length === 0) console.log('Options:');
+    for (const line of extra) console.log(line);
   }
 }
 

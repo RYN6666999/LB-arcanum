@@ -202,6 +202,14 @@ export interface Operation {
     positional?: string[];
     stdin?: string;
     hidden?: boolean;
+    /**
+     * Output-shaping (boolean) flags handled by the CLI layer, not by the
+     * operation payload. They are stripped from argv before parseOpArgs()
+     * and rendered into `--help` by printOpHelp().
+     */
+    presentationFlags?: string[];
+    /** Extra plain-text help lines printed after the Options block. */
+    extraHelp?: string[];
   };
 }
 
@@ -1356,7 +1364,19 @@ const find_orphans: Operation = {
     const { findOrphans } = await import('../commands/orphans.ts');
     return findOrphans(ctx.engine, { includePseudo: (p.include_pseudo as boolean) || false });
   },
-  cliHints: { name: 'orphans', hidden: true },
+  cliHints: {
+    name: 'orphans',
+    hidden: false,
+    presentationFlags: ['json', 'count'],
+    extraHelp: [
+      '  --json'.padEnd(28) + ' Output as JSON (for agent consumption)',
+      '  --count'.padEnd(28) + ' Output just the number of orphans',
+      '  --help, -h'.padEnd(28) + ' Show this help',
+      '',
+      'Output (default): grouped by domain, sorted alphabetically within each group',
+      'Summary line: N orphans out of M linkable pages (K total; K-M excluded)',
+    ],
+  },
 };
 
 // --- Information Scent (SPEC-0005 M2-B) ---
