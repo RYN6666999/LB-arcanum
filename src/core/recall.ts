@@ -51,6 +51,21 @@ const CONF_ICON: Record<string, string> = {
   red: '🔴過時',
 };
 
+export const RECALL_RECENCY_HALF_LIFE_DAYS = 30;
+
+export function computeRecencyBoost(
+  updatedAt: Date | string | null | undefined,
+  nowMs = Date.now(),
+  halfLifeDays = RECALL_RECENCY_HALF_LIFE_DAYS,
+  weight = 0.45,
+): number {
+  if (!updatedAt) return 0;
+  const ts = updatedAt instanceof Date ? updatedAt.getTime() : Date.parse(String(updatedAt));
+  if (!Number.isFinite(ts)) return 0;
+  const deltaDays = Math.max(0, (nowMs - ts) / 86_400_000);
+  return weight * Math.exp((-Math.LN2 * deltaDays) / halfLifeDays);
+}
+
 function cleanExcerpt(body: string, maxLen = 240): string {
   return (body || '')
     .replace(/^#+\s+.*$/gm, '')
@@ -133,9 +148,13 @@ export async function runRecall(
         COALESCE(m.confidence, 'yellow') AS conf,
         (
           (${scoreExpr})
-          * (CASE WHEN COALESCE(m.confidence, 'yellow') = 'red' THEN 0.35 ELSE 1.0 END)
+          * (CASE WHEN COALESCE(m.confidence, 'yellow') = 'red' OR COALESCE(p.frontmatter->>'superseded_by', '') <> '' THEN 0.35 ELSE 1.0 END)
           + LEAST(0.35, LN(1 + COALESCE(m.hit_count, 0)) * 0.12)
-          + (CASE WHEN p.updated_at >= NOW() - INTERVAL '180 days' THEN 0.12 ELSE 0.0 END)
+          + (
+              CASE WHEN COALESCE(m.confidence, 'yellow') = 'red' OR COALESCE(p.frontmatter->>'superseded_by', '') <> '' THEN 0.0
+              ELSE 0.45 * EXP(-LN(2) * GREATEST(0, EXTRACT(EPOCH FROM (NOW() - p.updated_at)) / 86400.0) / ${RECALL_RECENCY_HALF_LIFE_DAYS}.0)
+              END
+            )
         ) AS lscore
       FROM pages p
       LEFT JOIN gb_page_meta m ON m.page_id = p.id
@@ -155,7 +174,8 @@ export async function runRecall(
         WITH anchor AS (
           SELECT embedding FROM content_chunks WHERE page_id = $1 AND chunk_index = 0 AND embedding IS NOT NULL LIMIT 1
         )
-        SELECT p.slug, COALESCE(m.confidence, 'yellow') AS conf,
+        SELECT p.slug, p.updated_at, COALESCE(m.confidence, 'yellow') AS conf,
+               COALESCE(p.frontmatter->>'superseded_by', '') AS superseded_by,
                ROUND((1 - (cc.embedding <=> anchor.embedding))::numeric, 4) AS sim
         FROM anchor, content_chunks cc
         JOIN pages p ON p.id = cc.page_id
@@ -166,9 +186,12 @@ export async function runRecall(
         ORDER BY cc.embedding <=> anchor.embedding
         LIMIT 6
       `, [anchorId]);
+      const nowMs = Date.now();
       for (const v of vecExpanded) {
-        const mult = v.conf === 'red' ? 0.4 : 1.8;
-        const boost = Number(v.sim) * mult;
+        const isStale = v.conf === 'red' || Boolean(String(v.superseded_by || '').trim());
+        const mult = isStale ? 0.4 : 1.8;
+        const recencyBonus = isStale ? 0 : computeRecencyBoost(v.updated_at, nowMs, RECALL_RECENCY_HALF_LIFE_DAYS, 0.25);
+        const boost = Number(v.sim) * mult + recencyBonus;
         seedScoreMap.set(v.slug, Math.max(seedScoreMap.get(v.slug) || 0, boost));
       }
     }
@@ -209,6 +232,7 @@ export async function runRecall(
            COALESCE(m.hit_count, 0)::int AS hit_count,
            COALESCE(m.domain_slug, '') AS domain_slug,
            COALESCE(m.breadcrumb, '') AS breadcrumb,
+           COALESCE(p.frontmatter->>'superseded_by', '') AS superseded_by,
            hub.slug AS hub_slug
     FROM pages p
     LEFT JOIN gb_page_meta m ON m.page_id = p.id
@@ -228,18 +252,21 @@ export async function runRecall(
     .filter(Boolean)
     .map(r => {
       if (r.domain_slug) activeDomains.add(r.domain_slug);
+      const supersededBy = String(r.superseded_by || '').trim();
+      const effectiveConf = (supersededBy ? 'red' : (r.confidence || 'yellow')) as 'green' | 'yellow' | 'red';
+      const effectiveBreadcrumb = r.breadcrumb || (supersededBy ? `superseded_by: ${supersededBy}` : undefined);
       return {
         id: Number(r.id),
         slug: r.slug,
         title: r.title || r.slug,
         type: r.type,
-        confidence: (r.confidence || 'yellow') as 'green' | 'yellow' | 'red',
+        confidence: effectiveConf,
         score: Number((seedScoreMap.get(r.slug) || 0).toFixed(3)),
         hitCount: Number(r.hit_count || 0) + (opts?.readOnly ? 0 : 1),
         hubSlug: r.hub_slug || null,
         l0: r.l0 || cleanExcerpt(r.body, 80),
         excerpt: fullMode ? cleanExcerpt(r.body, 320) : undefined,
-        breadcrumb: r.breadcrumb || undefined,
+        breadcrumb: effectiveBreadcrumb,
       };
     });
 
@@ -255,7 +282,8 @@ export async function runRecall(
       FROM gb_page_meta m
       JOIN pages p ON p.id = m.page_id
       WHERE m.is_pinned = TRUE AND m.domain_slug IN (${domSql})
-      ORDER BY p.id ASC
+        AND COALESCE(p.frontmatter->>'superseded_by', '') = ''
+      ORDER BY p.updated_at DESC, p.id DESC
       LIMIT 4
     `);
     pinnedContext = pinRows.map((r: any) => ({
