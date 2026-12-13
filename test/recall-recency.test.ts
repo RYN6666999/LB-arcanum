@@ -1,5 +1,11 @@
 import { describe, test, expect } from 'bun:test';
-import { computeRecencyBoost, runRecall, RECALL_RECENCY_HALF_LIFE_DAYS } from '../src/core/recall.ts';
+import {
+  computeRecencyBoost,
+  formatRecallText,
+  formatSupersededTombstone,
+  runRecall,
+  RECALL_RECENCY_HALF_LIFE_DAYS,
+} from '../src/core/recall.ts';
 
 describe('GBrain recall recency weighting & superseded_by demotion', () => {
   test('computeRecencyBoost follows 30-day exponential half-life decay', () => {
@@ -133,9 +139,101 @@ describe('GBrain recall recency weighting & superseded_by demotion', () => {
     expect(idxFresh).toBeGreaterThanOrEqual(0);
     expect(idxFresh).toBeLessThan(idxSup);
 
-    // superseded seed must display as red confidence with superseded_by breadcrumb
+    // superseded seed must display as red confidence with superseded_by breadcrumb & tombstone
     const supSeed = res.seeds.find(s => s.slug === 'distilled/old-superseded');
     expect(supSeed?.confidence).toBe('red');
     expect(supSeed?.breadcrumb).toContain('superseded_by: distilled/recent-note');
+    expect(supSeed?.l0).toBe(formatSupersededTombstone('distilled/recent-note'));
+    expect(supSeed?.l0).not.toContain('Old summary');
+  });
+
+  test('superseded_by pages emit concise tombstone and never leak stale seed/associative body or fullMode excerpt', async () => {
+    const mockDb = {
+      async executeRaw<T = any>(sql: string): Promise<T[]> {
+        if (sql.includes('AS lscore')) {
+          return [
+            { id: 20, slug: 'policy/current-price', conf: 'green', lscore: 2.0 },
+            { id: 21, slug: 'policy/old-price', conf: 'green', lscore: 0.7 },
+          ] as T[];
+        }
+        if (sql.includes('WITH anchor AS')) return [] as T[];
+        if (sql.includes('gb_canary_queue')) return [{ cnt: 0 }] as T[];
+        if (sql.includes('WHERE p.slug IN')) {
+          return [
+            {
+              id: 20,
+              slug: 'policy/current-price',
+              title: 'Current Price',
+              type: 'note',
+              body: '現行價格為 NT$3,800。',
+              confidence: 'green',
+              l0: '現行價格 NT$3,800',
+              hit_count: 2,
+              domain_slug: 'biz',
+              breadcrumb: '',
+              superseded_by: '',
+              hub_slug: null,
+            },
+            {
+              id: 21,
+              slug: 'policy/old-price',
+              title: 'Old Price',
+              type: 'note',
+              body: '已過期舊報價 800 元，勿引用。',
+              confidence: 'green',
+              l0: '舊報價 800 元',
+              hit_count: 5,
+              domain_slug: 'biz',
+              breadcrumb: '',
+              superseded_by: 'policy/current-price',
+              hub_slug: null,
+            },
+          ] as T[];
+        }
+        if (sql.includes('FROM links l') && sql.includes('JOIN pages nb')) {
+          return [
+            {
+              link_id: 501,
+              seed_id: 20,
+              nb_id: 22,
+              link_type: 'related',
+              context: 'cos=0.9',
+              ltp_weight: 1.0,
+              days_idle: 1,
+              slug: 'policy/old-contract',
+              title: 'Old Contract',
+              type: 'note',
+              body: '已作廢舊合約條款 9999 元。',
+              superseded_by: 'policy/current-contract',
+              confidence: 'green',
+              l0: '舊合約 9999 元',
+              breadcrumb: '',
+            },
+          ] as T[];
+        }
+        return [] as T[];
+      },
+    };
+
+    const res = await runRecall(mockDb, '報價', 4, true, { readOnly: true });
+
+    const oldSeed = res.seeds.find(s => s.slug === 'policy/old-price');
+    expect(oldSeed?.confidence).toBe('red');
+    expect(oldSeed?.l0).toBe('已廢止，請改讀現行頁：policy/current-price');
+    expect(oldSeed?.excerpt).toBeUndefined();
+
+    const oldAssoc = res.associative.find(a => a.slug === 'policy/old-contract');
+    expect(oldAssoc?.confidence).toBe('red');
+    expect(oldAssoc?.l0).toBe('已廢止，請改讀現行頁：policy/current-contract');
+    expect(oldAssoc?.breadcrumb).toBe('superseded_by: policy/current-contract');
+
+    const compactText = formatRecallText(res, { deep: false });
+    const deepText = formatRecallText(res, { deep: true });
+    for (const rendered of [compactText, deepText]) {
+      expect(rendered).toContain('已廢止，請改讀現行頁：policy/current-price');
+      expect(rendered).toContain('已廢止，請改讀現行頁：policy/current-contract');
+      expect(rendered).not.toContain('800 元');
+      expect(rendered).not.toContain('9999 元');
+    }
   });
 });

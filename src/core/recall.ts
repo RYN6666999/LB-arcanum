@@ -66,6 +66,10 @@ export function computeRecencyBoost(
   return weight * Math.exp((-Math.LN2 * deltaDays) / halfLifeDays);
 }
 
+export function formatSupersededTombstone(supersededBy: string): string {
+  return `已廢止，請改讀現行頁：${supersededBy}`;
+}
+
 function cleanExcerpt(body: string, maxLen = 240): string {
   return (body || '')
     .replace(/^#+\s+.*$/gm, '')
@@ -264,8 +268,8 @@ export async function runRecall(
         score: Number((seedScoreMap.get(r.slug) || 0).toFixed(3)),
         hitCount: Number(r.hit_count || 0) + (opts?.readOnly ? 0 : 1),
         hubSlug: r.hub_slug || null,
-        l0: r.l0 || cleanExcerpt(r.body, 80),
-        excerpt: fullMode ? cleanExcerpt(r.body, 320) : undefined,
+        l0: supersededBy ? formatSupersededTombstone(supersededBy) : (r.l0 || cleanExcerpt(r.body, 80)),
+        excerpt: supersededBy ? undefined : (fullMode ? cleanExcerpt(r.body, 320) : undefined),
         breadcrumb: effectiveBreadcrumb,
       };
     });
@@ -305,6 +309,7 @@ export async function runRecall(
       COALESCE(lw.weight, 1.0) AS ltp_weight,
       EXTRACT(EPOCH FROM (NOW() - COALESCE(lw.last_activated_at, NOW()))) / 86400.0 AS days_idle,
       nb.slug, nb.title, nb.type, COALESCE(nb.compiled_truth, '') AS body,
+      COALESCE(nb.frontmatter->>'superseded_by', '') AS superseded_by,
       COALESCE(m.confidence, 'yellow') AS confidence,
       COALESCE(m.l0_abstract, '') AS l0,
       COALESCE(m.breadcrumb, '') AS breadcrumb
@@ -327,10 +332,12 @@ export async function runRecall(
   for (const r of hopRows) {
     const nbId = Number(r.nb_id);
     if (seedIdSet.has(nbId)) continue;
+    const supersededBy = String(r.superseded_by || '').trim();
+    const effectiveConf = (supersededBy ? 'red' : (r.confidence || 'yellow')) as 'green' | 'yellow' | 'red';
     const cosMatch = String(r.context || '').match(/cos=([0-9.]+)/);
     const baseSim = cosMatch ? Number(cosMatch[1]) : 0.85;
     const decayFactor = Math.max(0.65, Math.pow(0.5, Number(r.days_idle || 0) / 180));
-    const confPenalty = r.confidence === 'red' ? 0.3 : 1.0;
+    const confPenalty = effectiveConf === 'red' ? 0.3 : 1.0;
     const edgeScore = baseSim * Number(r.ltp_weight || 1.0) * decayFactor * confPenalty;
     const viaLabel = `${seedSlugById.get(Number(r.seed_id))} --[${r.link_type || 'link'}]-->`;
 
@@ -340,12 +347,12 @@ export async function runRecall(
         slug: r.slug,
         title: r.title || r.slug,
         type: r.type,
-        confidence: (r.confidence || 'yellow') as 'green' | 'yellow' | 'red',
+        confidence: effectiveConf,
         resonance: edgeScore,
         viaSet: new Set([viaLabel]),
-        l0: r.l0 || cleanExcerpt(r.body, 80),
-        body: r.body,
-        breadcrumb: r.breadcrumb || '',
+        l0: supersededBy ? formatSupersededTombstone(supersededBy) : (r.l0 || cleanExcerpt(r.body, 80)),
+        body: supersededBy ? '' : r.body,
+        breadcrumb: r.breadcrumb || (supersededBy ? `superseded_by: ${supersededBy}` : ''),
         linkIds: [Number(r.link_id)],
       });
     } else {
