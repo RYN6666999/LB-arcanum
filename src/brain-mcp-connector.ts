@@ -352,6 +352,7 @@ async function main() {
         const ok = oauth.verifyAccessToken(bearer) || verifyStaticToken(STATIC_TOKEN, bearer);
 
         if (!ok) {
+          console.error(`[gbrain-mcp] /mcp 401 method=${req.method} has_auth=${Boolean(bearer)}`);
           return Response.json(
             { error: 'unauthorized', message: 'OAuth 2.1 or Bearer token required' },
             {

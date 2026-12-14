@@ -5,6 +5,7 @@ import path from 'path';
 
 const ACCESS_TTL_SEC = 60 * 60;
 const REFRESH_TTL_SEC = 30 * 24 * 60 * 60;
+const REFRESH_GRACE_SEC = 5 * 60;
 const CODE_TTL_SEC = 5 * 60;
 const PENDING_TTL_SEC = 10 * 60;
 const MAX_CLIENTS = 256;
@@ -79,6 +80,8 @@ interface OAuthToken {
 
 interface PersistedState {
   clients: Record<string, OAuthClient>;
+  pending?: Record<string, PendingAuth>;
+  codes?: Record<string, AuthCode>;
   access: Record<string, OAuthToken>;
   refresh: Record<string, OAuthToken>;
 }
@@ -144,22 +147,26 @@ export class OAuthProvider {
   private ownerToken: string;
   private approvalBase: string;
   private statePath: string;
+  private graceSeconds: number;
   private resourceUrls: Set<string>;
   private clients = new Map<string, OAuthClient>();
   private pending = new Map<string, PendingAuth>();
   private codes = new Map<string, AuthCode>();
   private access = new Map<string, OAuthToken>();
   private refresh = new Map<string, OAuthToken>();
+  private grace = new Map<string, { token: OAuthToken; until: number }>();
 
   constructor(opts: {
     ownerToken: string;
     approvalBase: string;
     statePath?: string;
     resourceUrls?: string[];
+    graceSeconds?: number;
   }) {
     this.ownerToken = opts.ownerToken;
     this.approvalBase = opts.approvalBase.replace(/\/+$/, '');
     this.statePath = opts.statePath || path.join(os.homedir(), '.gbrain', 'oauth-state.json');
+    this.graceSeconds = typeof opts.graceSeconds === 'number' && opts.graceSeconds >= 0 ? opts.graceSeconds : REFRESH_GRACE_SEC;
     this.resourceUrls = new Set(opts.resourceUrls || [`${this.approvalBase}/mcp`]);
     this.load();
   }
@@ -210,6 +217,9 @@ export class OAuthProvider {
     }
     for (const [k, t] of this.refresh) {
       if (t.expires_at <= now) this.refresh.delete(k);
+    }
+    for (const [k, g] of this.grace) {
+      if (g.until <= now) this.grace.delete(k);
     }
   }
 
@@ -498,12 +508,15 @@ export class OAuthProvider {
         const rec = this.codes.get(codeStr);
         this.codes.delete(codeStr);
         if (!rec || rec.expires_at <= Math.floor(Date.now() / 1000)) {
+          console.error(`[gbrain-oauth] /token 400 grant=authorization_code reason=expired_or_unknown client=${clientId.slice(0, 8)}`);
           return this.oauthErr('invalid_grant', 'invalid or expired code', 400, headers);
         }
         if (rec.client_id !== clientId) {
+          console.error(`[gbrain-oauth] /token 400 grant=authorization_code reason=client_mismatch client=${clientId.slice(0, 8)}`);
           return this.oauthErr('invalid_grant', 'client_id mismatch', 400, headers);
         }
         if (rec.code_challenge && !pkceVerify(verifier, rec.code_challenge)) {
+          console.error(`[gbrain-oauth] /token 400 grant=authorization_code reason=pkce_failed client=${clientId.slice(0, 8)}`);
           return this.oauthErr('invalid_grant', 'PKCE verification failed', 400, headers);
         }
         const issued = this.issueTokens(rec.client_id, rec.scopes, rec.resource);
@@ -511,20 +524,34 @@ export class OAuthProvider {
       }
 
       if (grantType === 'refresh_token') {
+        const now = Math.floor(Date.now() / 1000);
         const rtStr = params.get('refresh_token') || '';
-        const rec = this.refresh.get(rtStr);
-        if (!rec || rec.expires_at <= Math.floor(Date.now() / 1000)) {
+        const activeRec = this.refresh.get(rtStr);
+        const graceRec = !activeRec ? this.grace.get(rtStr) : undefined;
+        const rec = activeRec && activeRec.expires_at > now
+          ? activeRec
+          : graceRec && graceRec.until >= now
+            ? graceRec.token
+            : undefined;
+        if (!rec) {
+          console.error(`[gbrain-oauth] /token 400 grant=refresh_token reason=expired_or_unknown client=${clientId.slice(0, 8)}`);
           return this.oauthErr('invalid_grant', 'invalid or expired refresh_token', 400, headers);
         }
         if (rec.client_id !== clientId) {
+          console.error(`[gbrain-oauth] /token 400 grant=refresh_token reason=client_mismatch client=${clientId.slice(0, 8)}`);
           return this.oauthErr('invalid_grant', 'client_id mismatch', 400, headers);
         }
+        const until = graceRec ? graceRec.until : now + this.graceSeconds;
         this.refresh.delete(rtStr);
+        if (this.graceSeconds > 0) {
+          this.grace.set(rtStr, { token: rec, until });
+        }
         const scopesParam = (params.get('scope') || '').split(/\s+/).filter(Boolean);
         const issued = this.issueTokens(rec.client_id, scopesParam.length ? scopesParam : rec.scopes, rec.resource);
         return this.json(issued, 200, headers);
       }
 
+      console.error(`[gbrain-oauth] /token 400 grant=${grantType} reason=unsupported_grant_type client=${clientId.slice(0, 8)}`);
       return this.oauthErr('unsupported_grant_type', grantType, 400, headers);
     }
 
