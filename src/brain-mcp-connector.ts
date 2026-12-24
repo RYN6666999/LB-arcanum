@@ -173,6 +173,11 @@ async function main() {
     console.error('No gbrain config found. Run: gbrain init');
     process.exit(1);
   }
+  // SPEC-0031 Wiring 1: propagate openai_api_key from config.json to process.env
+  // so LaunchAgent daemon enables put_page auto-embedding and hybrid vector search.
+  if (!process.env.OPENAI_API_KEY && cfg.openai_api_key) {
+    process.env.OPENAI_API_KEY = cfg.openai_api_key;
+  }
   const engineCfg = toEngineConfig(cfg);
   const engine = await createEngine(engineCfg);
   await engine.connect(engineCfg);

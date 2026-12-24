@@ -27,6 +27,8 @@ export interface ImportResult {
   chunks: number;
   /** The content_hash stored in the DB (SHA-256 of parsed canonical fields). */
   content_hash?: string;
+  /** Non-empty when another slug already stores the exact same content_hash. */
+  duplicate_of_slug?: string;
   error?: string;
   /**
    * Parsed page content. Present for status='imported' AND status='skipped'
@@ -98,6 +100,20 @@ export async function importFromContent(
     return { slug, status: 'skipped', chunks: 0, content_hash: hash, parsedPage };
   }
 
+  // SPEC-0031 Wiring 1: detect cross-slug exact content_hash duplicate at write time.
+  let duplicateOfSlug: string | undefined;
+  try {
+    const dupRows = await engine.executeRaw<{ slug: string }>(
+      `SELECT slug FROM pages WHERE content_hash = $1 AND slug <> $2 LIMIT 1`,
+      [hash, slug],
+    );
+    if (dupRows.length > 0 && dupRows[0]?.slug) {
+      duplicateOfSlug = dupRows[0].slug;
+    }
+  } catch {
+    // Non-fatal: keep write resilient even when engine mock omits executeRaw
+  }
+
   // Chunk compiled_truth and timeline
   const chunks: ChunkInput[] = [];
   if (parsed.compiled_truth.trim()) {
@@ -156,7 +172,14 @@ export async function importFromContent(
     }
   });
 
-  return { slug, status: 'imported', chunks: chunks.length, content_hash: hash, parsedPage };
+  return {
+    slug,
+    status: 'imported',
+    chunks: chunks.length,
+    content_hash: hash,
+    ...(duplicateOfSlug ? { duplicate_of_slug: duplicateOfSlug } : {}),
+    parsedPage,
+  };
 }
 
 /**

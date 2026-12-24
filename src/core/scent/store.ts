@@ -183,6 +183,15 @@ export async function markPageSuperseded(
        updated_at         = now()`,
     [pageId, supersededBySlug],
   );
+  // SPEC-0031 Wiring 2: sync superseded_by into pages.frontmatter so recall.ts
+  // automatically demotes superseded pages (0.35x) and emits the breadcrumb.
+  await engine.executeRaw(
+    `UPDATE pages
+     SET frontmatter = COALESCE(frontmatter, '{}'::jsonb) || jsonb_build_object('superseded_by', $2::text),
+         updated_at  = now()
+     WHERE id = $1`,
+    [pageId, supersededBySlug],
+  );
   return true;
 }
 

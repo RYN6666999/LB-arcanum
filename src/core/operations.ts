@@ -421,6 +421,7 @@ const put_page: Operation = {
       status: result.status === 'imported' ? 'created_or_updated' : result.status,
       chunks: result.chunks,
       content_hash: result.content_hash ?? '',
+      ...(result.duplicate_of_slug ? { duplicate_of_slug: result.duplicate_of_slug } : {}),
       ...(autoLinks ? { auto_links: autoLinks } : {}),
       ...(autoTimeline ? { auto_timeline: autoTimeline } : {}),
       ...(writerLint ? { writer_lint: writerLint } : {}),
