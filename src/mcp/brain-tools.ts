@@ -163,6 +163,11 @@ export function startWmBootBackgroundRefresh(): ReturnType<typeof setInterval> |
   const warm = () => {
     try {
       const fp = computeWmFingerprint();
+      const prev = wmBootCache.get('fast');
+      if (prev && prev.fingerprint === fp) {
+        prev.ts = Date.now();
+        return;
+      }
       const r = runWm(['boot', '--fast'], { WM_BOOT_CACHE: '0' });
       if (r.ok) {
         wmBootCache.set('fast', { fingerprint: fp, output: r.stdout, ts: Date.now() });
