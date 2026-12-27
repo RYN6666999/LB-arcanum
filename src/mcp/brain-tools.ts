@@ -4,6 +4,7 @@ import os from 'os';
 import path from 'path';
 import type { McpToolDef } from './tool-defs.ts';
 import { recallQuery, formatRecallText } from '../core/recall.ts';
+import { isSidecarReady, sidecarRecall, scheduleSidecarRefresh } from '../core/sqlite-sidecar.ts';
 import type { BrainEngine } from '../core/engine.ts';
 
 const WM_SCRIPT = process.env.WORK_MEMORY_SCRIPT
@@ -287,7 +288,12 @@ export async function callBrainExtraTool(
         if (hit) recallCache.delete(cacheKey);
       }
 
-      const res = await recallQuery(query, { limit, full, readOnly, engine });
+      let res = (!deep && !full && isSidecarReady())
+        ? await sidecarRecall(query, { limit })
+        : null;
+      if (!res || res.seeds.length === 0) {
+        res = await recallQuery(query, { limit, full, readOnly, engine });
+      }
       let text = fmt === 'json'
         ? JSON.stringify(res)
         : formatRecallText(res, { deep });
@@ -344,6 +350,7 @@ export async function callBrainExtraTool(
         return { content: [{ type: 'text', text: r.stderr || r.stdout || 'wm log failed' }], isError: true };
       }
       invalidateWmBootCache();
+      if (engine) scheduleSidecarRefresh(engine);
       return { content: [{ type: 'text', text: r.stdout }] };
     }
 

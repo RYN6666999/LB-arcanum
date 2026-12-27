@@ -19,6 +19,13 @@ import {
   getWmBootCacheStats,
   startWmBootBackgroundRefresh,
 } from './mcp/brain-tools.ts';
+import {
+  isSidecarEnabled,
+  rebuildSidecar,
+  scheduleSidecarRefresh,
+  getSidecarStats,
+  closeSidecar,
+} from './core/sqlite-sidecar.ts';
 
 const WRITE_OPS = new Set([
   'put_page',
@@ -153,6 +160,7 @@ function createConnectorMcpServer(engine: BrainEngine): Server {
       const result = await op.handler(ctx, safeParams);
       if (WRITE_OPS.has(op.name)) {
         invalidateRecallCache();
+        scheduleSidecarRefresh(engine);
       }
       return { content: [{ type: 'text', text: truncateResultText(JSON.stringify(result), MAX_OP_RESULT_CHARS) }] };
     } catch (e: unknown) {
@@ -181,6 +189,16 @@ async function main() {
   const engineCfg = toEngineConfig(cfg);
   const engine = await createEngine(engineCfg);
   await engine.connect(engineCfg);
+
+  if (isSidecarEnabled()) {
+    void rebuildSidecar(engine).then((r) => {
+      if (r.ok) {
+        console.error(`[gbrain-sidecar] ready: ${r.gbrainDocs} gbrain + ${r.wmDocs} wm docs, ${r.vectors} vecs (${(r.fileSizeBytes / 1048576).toFixed(2)} MB) in ${r.buildMs}ms`);
+      } else {
+        console.error(`[gbrain-sidecar] initial build failed (fallback to PGLite): ${r.error}`);
+      }
+    });
+  }
 
   const ownerToken = loadOrCreateOwnerToken();
   const oauth = new OAuthProvider({
@@ -217,6 +235,7 @@ async function main() {
             recall: getRecallCacheStats(),
             wm_boot: getWmBootCacheStats(),
           },
+          sidecar: getSidecarStats(),
         });
       }
 
@@ -324,6 +343,7 @@ async function main() {
           const result = await op.handler(localCtx, safeParams);
           if (WRITE_OPS.has(op.name)) {
             invalidateRecallCache();
+            scheduleSidecarRefresh(engine);
           }
           // No truncation here: a local CLI caller is trusted and formatResult()
           // needs the whole object (get_page would render a cut-off page).
@@ -399,6 +419,7 @@ async function main() {
     }, 10_000);
     force.unref?.();
     try { server.stop(true); } catch { /* already stopped */ }
+    try { closeSidecar(); } catch { /* ignore */ }
     try {
       await engine.disconnect();
       console.error('[gbrain-mcp-connector] engine closed cleanly');
