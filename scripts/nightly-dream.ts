@@ -83,14 +83,15 @@ async function weaveSemanticLinks(db: { unsafe: (s: string) => Promise<any[]>; q
 
   let created = 0;
   for (const c of candidates) {
-    await db`
-      INSERT INTO links (from_page_id, to_page_id, link_type, context, link_source)
-      SELECT ${Number(c.from_id)}, ${Number(c.to_id)}, 'related_to', ${`nightly-dream cos=${c.sim}`}, 'manual'
-      WHERE NOT EXISTS (
-        SELECT 1 FROM links
-        WHERE from_page_id = ${Number(c.from_id)} AND to_page_id = ${Number(c.to_id)} AND link_type = 'related_to'
-      )
-    `;
+    await db.query(
+      `INSERT INTO links (from_page_id, to_page_id, link_type, context, link_source)
+       SELECT $1, $2, 'related_to', $3, 'manual'
+       WHERE NOT EXISTS (
+         SELECT 1 FROM links
+         WHERE from_page_id = $1 AND to_page_id = $2 AND link_type = 'related_to'
+       )`,
+      [Number(c.from_id), Number(c.to_id), `nightly-dream cos=${c.sim}`]
+    );
     created++;
   }
   return created;
@@ -144,6 +145,11 @@ async function main() {
 
   // 3. Canary >= 0.75 自動「多的蓋少的」
   try {
+    // 若 macOS iCloud Drive 將 gb-xray/*.ts 驅逐成 dataless stub，先喚回本機避免 EDEADLK
+    Bun.spawnSync(["/usr/bin/brctl", "download", path.dirname(CANARY_SCAN_PATH)], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     const canProc = Bun.spawnSync([BUN_BIN, "run", CANARY_SCAN_PATH, "--days=7", "--sim=0.75"], {
       stdout: "pipe",
       stderr: "pipe",

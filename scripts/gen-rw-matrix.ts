@@ -132,12 +132,19 @@ function main() {
     ...collectTsFiles(XRAY_ROOT, "gb-xray"),
   ];
 
+  const skippedFiles = new Set<string>();
   const rows = TARGETS.map((t) => {
     const readers: string[] = [];
     const writers: string[] = [];
     for (const f of files) {
       if (f.name.endsWith("gen-rw-matrix.ts")) continue;
-      const code = fs.readFileSync(f.fullPath, "utf8");
+      let code: string;
+      try {
+        code = fs.readFileSync(f.fullPath, "utf8");
+      } catch {
+        skippedFiles.add(f.name);
+        continue;
+      }
       const hasWrite = t.writePatterns.some((re) => re.test(code));
       const hasRead = t.readPatterns.some((re) => re.test(code));
       if (hasWrite) writers.push(f.name);

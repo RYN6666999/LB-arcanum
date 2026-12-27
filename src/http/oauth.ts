@@ -42,6 +42,21 @@ const ALLOWED_HOSTS = new Set([
 
 const GOOGLE_REDIRECT_RE = /^oauth-redirect(?:-[a-z0-9]+)?\.googleusercontent\.com$/i;
 
+export function isAllowedOrigin(origin: string | null): string | null {
+  if (!origin) return null;
+  try {
+    const u = new URL(origin);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+    const host = u.hostname.toLowerCase();
+    if (ALLOWED_HOSTS.has(host) || GOOGLE_REDIRECT_RE.test(host)) {
+      return origin;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 export interface OAuthClient {
   client_id: string;
   client_name?: string;

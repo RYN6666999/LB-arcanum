@@ -4,8 +4,67 @@
     {
       "name": "review",
       "runtimeExecutable": "python3",
-      "runtimeArgs": ["/Users/ryan/gbrain/review_server.py"],
+      "runtimeArgs": [
+        "/Users/ryan/gbrain/review_server.py"
+      ],
       "port": 7788
+    },
+    {
+      "name": "fdd-crm",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "8081",
+        "--directory",
+        "/Users/ryan/fdd-crm"
+      ],
+      "port": 8081
+    },
+    {
+      "name": "coldread",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "4173",
+        "--directory",
+        "/Users/ryan/gbrain/project/買房冷讀劇/app"
+      ],
+      "port": 4173
+    },
+    {
+      "name": "space-salvager",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "8642",
+        "--directory",
+        "/Users/ryan/gbrain/project/space-salvager"
+      ],
+      "port": 8642
+    },
+    {
+      "name": "cdan",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "-m",
+        "http.server",
+        "8765",
+        "--directory",
+        "/Users/ryan/Desktop"
+      ],
+      "port": 8765
+    },
+    {
+      "name": "aris-relay",
+      "runtimeExecutable": "python3",
+      "runtimeArgs": [
+        "/Users/ryan/Developer/neuralis/scripts/aris-relay.py"
+      ],
+      "port": 11550,
+      "autoPort": true
     }
   ]
 }

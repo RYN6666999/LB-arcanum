@@ -36,7 +36,7 @@ const WRITE_OPS = new Set([
   'ingest',
   'sync',
 ]);
-import { OAuthProvider, loadOrCreateOwnerToken } from './http/oauth.ts';
+import { OAuthProvider, loadOrCreateOwnerToken, isAllowedOrigin } from './http/oauth.ts';
 import { VERSION } from './version.ts';
 
 // Ensure gbrain embedding calls hit OpenAI directly rather than any local proxy
@@ -66,7 +66,6 @@ const SLIM_CORE_OPS = new Set(
         'put_page',
         'search',
         'list_pages',
-        'delete_page',
         'get_stats',
         'get_links',
         'add_link',
@@ -131,7 +130,7 @@ function createConnectorMcpServer(engine: BrainEngine): Server {
       return callBrainExtraTool(name, safeParams, engine);
     }
 
-    const op = operations.find(o => o.name === name);
+    const op = getExposedOperations().find(o => o.name === name);
     if (!op) {
       return { content: [{ type: 'text', text: `Error: Unknown tool: ${name}` }], isError: true };
     }
@@ -242,7 +241,9 @@ async function main() {
       // Loopback-only instant snapshot for `wm boot --fast` / `wm boot`
       if (p === '/local-wm-boot' && req.method === 'GET') {
         const fwd = req.headers.get('x-forwarded-for') || req.headers.get('cf-connecting-ip');
-        if (fwd) {
+        const hostHeader = (req.headers.get('host') || '').trim().toLowerCase();
+        const allowedLocalHosts = new Set([`127.0.0.1:${PORT}`, `localhost:${PORT}`, `[::1]:${PORT}`]);
+        if (fwd || !allowedLocalHosts.has(hostHeader)) {
           return Response.json(
             { ok: false, error: { code: 'forbidden', message: 'local-wm-boot is loopback-only' } },
             { status: 403 },
@@ -361,11 +362,15 @@ async function main() {
       }
 
       if (p === '/mcp') {
+        const allowedOrigin = isAllowedOrigin(req.headers.get('origin'));
+        const corsHeaders: Record<string, string> = allowedOrigin
+          ? { 'Access-Control-Allow-Origin': allowedOrigin, Vary: 'Origin' }
+          : { Vary: 'Origin' };
         if (req.method === 'OPTIONS') {
           return new Response(null, {
             status: 204,
             headers: {
-              'Access-Control-Allow-Origin': '*',
+              ...corsHeaders,
               'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
               'Access-Control-Allow-Headers': 'Content-Type, Authorization, MCP-Protocol-Version, Mcp-Session-Id',
             },
@@ -384,7 +389,7 @@ async function main() {
               status: 401,
               headers: {
                 'WWW-Authenticate': oauth.wwwAuthenticateHeader(PUBLIC_URL),
-                'Access-Control-Allow-Origin': '*',
+                ...corsHeaders,
               },
             },
           );

@@ -10,7 +10,7 @@ import type { BrainEngine } from '../core/engine.ts';
 const WM_SCRIPT = process.env.WORK_MEMORY_SCRIPT
   || path.join(os.homedir(), 'Projects', 'work-memory', 'scripts', 'wm');
 const WM_REPO = path.resolve(path.dirname(WM_SCRIPT), '..');
-const SUITE_REPO = path.join(os.homedir(), 'Projects', 'gemini-hands-suite');
+const SUITE_REPO = path.join(os.homedir(), 'Projects', 'sycove');
 
 // --- B1: In-memory LRU cache for gbrain_recall (disable with GBRAIN_CACHE=0) ---
 const RECALL_CACHE_MAX = Math.max(16, parseInt(process.env.GBRAIN_CACHE_MAX || '128', 10));

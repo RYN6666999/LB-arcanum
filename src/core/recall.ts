@@ -268,7 +268,7 @@ export async function runRecall(
         score: Number((seedScoreMap.get(r.slug) || 0).toFixed(3)),
         hitCount: Number(r.hit_count || 0) + (opts?.readOnly ? 0 : 1),
         hubSlug: r.hub_slug || null,
-        l0: supersededBy ? formatSupersededTombstone(supersededBy) : (r.l0 || cleanExcerpt(r.body, 80)),
+        l0: supersededBy ? formatSupersededTombstone(supersededBy) : (cleanExcerpt(r.body, 80) || r.l0 || ''),
         excerpt: supersededBy ? undefined : (fullMode ? cleanExcerpt(r.body, 320) : undefined),
         breadcrumb: effectiveBreadcrumb,
       };
@@ -279,14 +279,22 @@ export async function runRecall(
   const seedIdsSql = seedIds.join(',');
 
   let pinnedContext: RecallResultV3['pinnedContext'] = [];
-  if (activeDomains.size > 0) {
+  if (activeDomains.size > 0 && terms.length > 0) {
     const domSql = [...activeDomains].map(d => `'${d.replace(/'/g, "''")}'`).join(',');
+    const pinMatchExpr = terms
+      .map(t => {
+        const esc = t.replace(/'/g, "''");
+        return `(p.title ILIKE '%${esc}%' OR p.slug ILIKE '%${esc}%' OR COALESCE(p.compiled_truth,'') ILIKE '%${esc}%')`;
+      })
+      .join(' OR ');
     const pinRows = await db.executeRaw(`
-      SELECT p.id, p.slug, p.title, m.domain_slug, m.l0_abstract
+      SELECT p.id, p.slug, p.title, m.domain_slug, m.l0_abstract,
+             COALESCE(p.compiled_truth, '') AS body
       FROM gb_page_meta m
       JOIN pages p ON p.id = m.page_id
       WHERE m.is_pinned = TRUE AND m.domain_slug IN (${domSql})
         AND COALESCE(p.frontmatter->>'superseded_by', '') = ''
+        AND (${pinMatchExpr})
       ORDER BY p.updated_at DESC, p.id DESC
       LIMIT 4
     `);
@@ -295,7 +303,7 @@ export async function runRecall(
       slug: r.slug,
       title: r.title || r.slug,
       domainSlug: r.domain_slug,
-      l0: r.l0_abstract || '',
+      l0: cleanExcerpt(r.body, 80) || r.l0_abstract || '',
     }));
   }
 
@@ -350,7 +358,7 @@ export async function runRecall(
         confidence: effectiveConf,
         resonance: edgeScore,
         viaSet: new Set([viaLabel]),
-        l0: supersededBy ? formatSupersededTombstone(supersededBy) : (r.l0 || cleanExcerpt(r.body, 80)),
+        l0: supersededBy ? formatSupersededTombstone(supersededBy) : (cleanExcerpt(r.body, 80) || r.l0 || ''),
         body: supersededBy ? '' : r.body,
         breadcrumb: r.breadcrumb || (supersededBy ? `superseded_by: ${supersededBy}` : ''),
         linkIds: [Number(r.link_id)],
